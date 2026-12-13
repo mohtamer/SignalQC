@@ -28,6 +28,7 @@ import pandas as pd
 ENGINE=Path(__file__).resolve().parent
 APP=ENGINE.parents[1]
 sys.path.insert(0,str(APP)); sys.path.insert(0,str(ENGINE))
+from signalqc.figure_names_v1 import emit_plot_preview
 from signalqc.project import atomic_json, ProjectLock
 import stage2_io_v8_ncm as io
 from signalqc.method_settings_v1 import stage_method_settings
@@ -300,6 +301,9 @@ def _launch_worker(job,emit):
         active_event=None
         for line in process.stdout:
             log.write(line); log.flush()
+            if line.startswith('SIGNALQC_PREVIEW '):
+                emit_plot_preview(line,folder,'filtering',job['worker_id'],emit)
+                continue
             if line.startswith('SIGNALQC_EVENT '):
                 try:
                     event=json.loads(line[len('SIGNALQC_EVENT '):]); event['worker_id']=job['worker_id']

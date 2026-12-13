@@ -223,6 +223,8 @@ class Pipeline:
             elif stage=='acceptreject': script=engine/'stage1_parallel_v4_ncm.py'
             else: script=engine/'stage2_parallel_v5_ncm.py'
             inputs.extend(engine_inputs(engine))
+            if stage in ("filtering", "sanity"):
+                inputs.append(str(APP_ROOT / "engines" / "acceptreject" / "utc_alignment.py"))
             if stage in ('acceptreject','filtering'): inputs.append(str(APP_ROOT/'signalqc'/'figure_names_v1.py'))
             if stage=='sanity':
                 if cfg.get('station_catalog'): inputs.append(cfg['station_catalog'])

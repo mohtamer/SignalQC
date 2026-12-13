@@ -1,4 +1,4 @@
-"""Non-computational I/O for Main_AutoFC_v20_ncm.R.
+"""Non-computational I/O for Main_AutoFC_v21_ncm.R.
 
 Signal filtering is performed only in the R main and its original dependencies.
 This module joins exact trace identities, repairs metadata and persists R results.
@@ -86,34 +86,73 @@ def _timestamp_ns(value):
     return int(dt.timestamp()) * 1_000_000_000 + int(canonical[20:29])
 
 
-def _group_records(frame):
-    """Group compatible components within one sample, preserving exact keys.
+def _utc_helper():
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "acceptreject" / "utc_alignment.py"
+    spec = importlib.util.spec_from_file_location("signalqc_utc", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    This follows Stage 1's tolerance; duplicate components and unequal rates
-    are separate records. No waveform is shifted or interpolated here.
-    """
+
+_utc = _utc_helper()
+
+
+def _group_records(frame):
+    """Recompute the common UTC intersection from the source, including on imports."""
     buckets, result = {}, {}
+    frame["utc_start"] = ""
+    frame["utc_offset"] = 0.0
+    frame["utc_count"] = 0
     for index, row in frame.iterrows():
         base = tuple(str(row[field]) for field in ("event_id", "network", "station", "location")) + (str(row.component)[:2],)
         if not str(row.network).strip() or not str(row.station).strip():
             token = str(row.get("identity_group", "")).strip() or "isolated_" + str(row.trace_id)
             base = (str(row.event_id), "partial", token, str(row.component)[:2])
+        result[index] = "||".join(base) + "||invalid||" + str(index)
+        if row.metadata_error:
+            continue
         try:
-            timestamp = _timestamp_ns(row["starttime.s"])
+            start = _timestamp_ns(row["starttime.s"])
             dt = _number(row.timeStep)
-            if not math.isfinite(dt) or dt <= 0:
-                raise ValueError("Invalid sampling interval")
-            clusters = buckets.setdefault(base, [])
-            match = next((c for c in clusters if len(c["components"]) < 3 and str(row.component) not in c["components"] and
-                          math.isclose(c["dt"], dt, rel_tol=1e-10) and abs(c["start"] - timestamp) <= round(dt * 1e9)), None)
-            if match is None:
-                match = dict(start=timestamp, dt=dt, components=set(), group="||".join(base) + f"||{timestamp}||{len(clusters)}")
-                clusters.append(match)
-            match["components"].add(str(row.component))
-            result[index] = match["group"]
-        except (ValueError, TypeError):
-            result[index] = "||".join(base) + "||invalid_time||" + str(index)
-    return pd.Series(result)
+            n = int(row["count"])
+            if not math.isfinite(dt) or dt <= 0 or n < 2:
+                raise ValueError("Invalid sampling interval or duration")
+            end = start + round((n - 1) * dt * 1e9)
+            buckets.setdefault(base, []).append((start, end, index, dt, n, str(row.component)[2:]))
+        except (ValueError, TypeError, OverflowError) as exc:
+            frame.at[index, "metadata_error"] = str(exc)
+    for base, entries in buckets.items():
+        clusters = []
+        for entry in sorted(entries):
+            if not clusters or entry[0] > end:
+                clusters.append([])
+                end = entry[1]
+            clusters[-1].append(entry)
+            end = max(end, entry[1])
+        channels = {e[5] for e in entries}
+        for k, cluster in enumerate(clusters):
+            starts, ends, indices, steps, counts, components = zip(*cluster)
+            try:
+                if len(entries) == len(channels) and len(clusters) > 1:
+                    raise ValueError("Components have no common UTC interval")
+                if len(set(components)) != len(indices) or len(indices) > 3:
+                    raise ValueError("Ambiguous overlapping components")
+                if len(indices) == 3 and set(components) not in (set("ENZ"), set("12Z"), set("123")):
+                    raise ValueError("Ambiguous three-component orientation")
+                if max(steps) - min(steps) >= 1e-9:
+                    raise ValueError("Incompatible component sampling rates")
+                grid = _utc.plan(starts, counts, steps[0])
+                for i, offset in zip(indices, grid["offsets"]):
+                    result[i] = "||".join(base) + f"||{max(starts)}||{k}"
+                    frame.at[i, "utc_start"] = grid["start"]
+                    frame.at[i, "utc_offset"] = offset
+                    frame.at[i, "utc_count"] = grid["count"]
+                    frame.at[i, "timeStep"] = steps[0]
+            except ValueError as exc:
+                for i in indices:
+                    frame.at[i, "metadata_error"] = str(exc)
+    return pd.Series(result, dtype=object)
 
 
 def prepare_metadata(h5_path, meta_path, output_dir):
@@ -236,16 +275,16 @@ def prepare_metadata(h5_path, meta_path, output_dir):
                     df.at[index, column] = str(item.get(column, ""))
     df["trace.id"] = df.trace_id
     df["rec_id"] = [f"row_{i}" for i in range(len(df))]
-    df["group_id"] = _group_records(df)
     df["acrjfinal"] = True
     valid = df.metadata_error.eq("")
     df = pd.concat([df.loc[valid].drop_duplicates(subset=["event_id", "trace_id"], keep="first"), df.loc[~valid]]).sort_index()
+    df["group_id"] = _group_records(df)
     target = Path(output_dir) / "normalized_stage1.csv"
     df.to_csv(target, index=False)
     return str(target)
 
 
-def read_acceleration(h5_path, event_id, trace_id):
+def read_acceleration(h5_path, event_id, trace_id, offset=0., count=None, dt=None):
     with h5py.File(h5_path, "r") as hf:
         group = hf[str(event_id)][str(trace_id)]
         data = group["acceleration_waveform"]
@@ -255,7 +294,10 @@ def read_acceleration(h5_path, event_id, trace_id):
                    "gal": .01, "g": 9.80665, "mg": .00980665}
         if unit not in factors:
             raise ValueError(f"Unrecognized acceleration units {unit!r}")
-        return np.asarray(data, dtype=float) * factors[unit]
+        values = np.asarray(data, dtype=float) * factors[unit]
+        if count is None:
+            return values
+        return _utc.align_array(values, float(offset) / float(dt), count)
 
 
 def run_signature(h5_path, metadata_path, config_json):
@@ -268,13 +310,14 @@ def run_signature(h5_path, metadata_path, config_json):
         config.pop(key, None)
     signature.update(json.dumps(config, sort_keys=True).encode())
     engine = Path(__file__).parent
-    active = ("Main_AutoFC_v20_ncm.R", "stage2_io_v8_ncm.py", "stage2_parallel_v3_ncm.py", "corner_selection_v2_app.R", "autofc_v2_app.R", "autoparr.R", "Baseline.r", "DC.mean.r",
+    active = ("Main_AutoFC_v21_ncm.R", "stage2_io_v8_ncm.py", "stage2_parallel_v5_ncm.py", "corner_selection_v2_app.R", "autofc_v2_app.R", "autoparr.R", "Baseline.r", "DC.mean.r",
               "fbutter.r", "FAS.r", "Filter.r", "Integrate2VD.r", "Taper.r", "windows.r", "SMOOTH.r",
               "hk_nn_wrapper.R", "hk_nn.py", "autofc_option7_python_v1_app.R", "guo_python_v1.py", "period_NGA.dat")
     dependencies = [engine / name for name in active] + sorted((engine / "RCTC" / "src").glob("*.cpp"))
     for path in dependencies:
         signature.update(path.read_bytes())
     signature.update((engine.parent / "acceptreject" / "hdf5_reader_v11_ncm.py").read_bytes())
+    signature.update((engine.parent / "acceptreject" / "utc_alignment.py").read_bytes())
     signature.update((engine.parents[1] / "signalqc" / "method_settings_v1.py").read_bytes())
     return signature.hexdigest()
 
@@ -337,19 +380,21 @@ def write_processed(source, destination, event_id, trace_id, acceleration_g, vel
         for attr in ("start_time_ns", "end_time", "end_time_ns", "npts"):
             if attr in group.attrs:
                 group.attrs["original_" + attr] = group.attrs[attr]
-        group.attrs["trim_start_sample"] = int(first_sample_index)
+        shift = float(md.get("utc_offset", 0.0)) / float(dt)
+        whole = abs(shift - round(shift)) <= 1e-7
+        group.attrs["trim_start_sample"] = (round(shift) if whole else shift) + int(first_sample_index)
+        group.attrs["utc_alignment_offset_s"] = float(md.get("utc_offset", 0.0))
+        group.attrs["utc_alignment_method"] = "slice" if whole else "windowed_sinc"
         group.attrs["sampling_rate"] = 1 / float(dt)
         group.attrs["npts"] = len(arrays[0])
         start = _text(group.attrs.get("start_time", ""))
-        try:
-            group.attrs["start_time"] = _shift_time(start, int(first_sample_index) * float(dt))
-            group.attrs["end_time"] = _shift_time(start, (int(first_sample_index) + len(arrays[0]) - 1) * float(dt))
-            group.attrs["original_start_time_ns"] = _timestamp_ns(start)
-            group.attrs["start_time_ns"] = _timestamp_ns(group.attrs["start_time"])
-            group.attrs["end_time_ns"] = _timestamp_ns(group.attrs["end_time"])
-        except ValueError:
-            pass
-        group.attrs["processing_engine"] = "Main_AutoFC_v20_ncm.R"
+        common = md.get("utc_start") or start
+        group.attrs["start_time"] = _shift_time(common, int(first_sample_index) * float(dt))
+        group.attrs["end_time"] = _shift_time(common, (int(first_sample_index) + len(arrays[0]) - 1) * float(dt))
+        group.attrs["original_start_time_ns"] = _timestamp_ns(start)
+        group.attrs["start_time_ns"] = _timestamp_ns(group.attrs["start_time"])
+        group.attrs["end_time_ns"] = _timestamp_ns(group.attrs["end_time"])
+        group.attrs["processing_engine"] = "Main_AutoFC_v21_ncm.R"
         group.attrs["processing_signature"] = signature
         group.attrs["original_trace_id"] = trace_id
         group.attrs["processing_audit_id"] = audit_id

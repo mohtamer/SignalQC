@@ -45,7 +45,7 @@ app_export <- function() {
 }
 
 # A triplet must be one simultaneous NSL/channel-family recording, never three
-# segments of one component. Repeated records are matched within one sample.
+# segments of one component. Use the common UTC interval of each unambiguous triplet.
 app_groups <- function(ts.info) {
   active <- ts.info[which(!is.na(ts.info$use) & ts.info$use), , drop=FALSE]
   groups <- list()
@@ -68,13 +68,17 @@ app_groups <- function(ts.info) {
     family <- family[order(as.numeric(app_time(family$recstime)), family$component),,drop=FALSE]
     remaining <- seq_len(nrow(family))
     while (length(remaining)) {
-      first <- remaining[1]
-      tolerance <- max(family$delta[remaining], na.rm=TRUE) + 1e-7
-      aligned <- remaining[abs(as.numeric(difftime(app_time(family$recstime[remaining]),
-                                        app_time(family$recstime[first]),units="secs"))) <= tolerance]
-      if (!length(aligned)) aligned <- first
+      starts <- as.numeric(app_time(family$recstime))
+      ends <- as.numeric(app_time(family$recetime))
+      aligned <- remaining[1]
+      # Separate disjoint recordings. Do not arbitrarily match duplicate channels.
+      repeat {
+        candidates <- remaining[starts[remaining] <= max(ends[aligned])]
+        if (length(candidates) <= length(aligned)) break
+        aligned <- candidates
+      }
       component <- substring(family$component[aligned],3,3)
-      valid <- length(aligned)==3 && length(unique(component))==3 &&
+      valid <- length(aligned)==3 && max(starts[aligned]) < min(ends[aligned]) && length(unique(component))==3 &&
         (setequal(component,c("N","E","Z")) || setequal(component,c("1","2","Z")) || setequal(component,c("1","2","3"))) &&
         max(family$delta[aligned])-min(family$delta[aligned]) < 1e-9
       ids <- family$rec_id[aligned]

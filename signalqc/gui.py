@@ -20,6 +20,7 @@ import pyqtgraph as pg
 from .project import APP_ROOT,SOURCE_ROOT,Project,defaults,CHECKS,atomic_json
 from .data import inspect_inputs,read_table,hdf5_records,read_waveform,walk_files
 from .pipeline import Pipeline,load_engine
+from .live_plots import LivePlots
 from .user_paths import user_state_dir, default_projects_dir, console_python
 from .workflow_v2 import relevant_input_config, validate_workflow
 
@@ -425,6 +426,8 @@ class Window(QMainWindow):
         self.acceptance_methods_box.setVisible('acceptreject' in selected)
         self.filter_methods_box.setVisible('filtering' in selected)
         self.figures.setVisible(bool(selected & {'acceptreject','filtering'}))
+        self.show_live_plots.setVisible(bool(selected & {'acceptreject','filtering'}))
+        self.show_live_plots.setEnabled(self.figures.isChecked())
         self.catalog_box.setVisible(preparation or 'sanity' in selected and self.checks['6'].isChecked())
         self.form_row_visible(self.catalog_form,self.event_catalog,preparation)
         self.mapping_buttons['event'].setVisible(preparation)
@@ -487,6 +490,11 @@ class Window(QMainWindow):
         self.custom_button=QPushButton('Use my own data'); self.custom_button.clicked.connect(self.use_own_data); row.addWidget(self.custom_button)
         self.pause_button=QPushButton('Pause safely'); self.pause_button.setEnabled(False); self.pause_button.clicked.connect(self.pause); row.addWidget(self.pause_button)
         openout=QPushButton('Open project folder'); openout.clicked.connect(lambda:self.open_path(self.project.folder) if self.project else None); row.addWidget(openout); row.addStretch(); page.addLayout(row)
+        self.show_live_plots=QCheckBox('Show live plots during screening and filtering')
+        self.show_live_plots.setToolTip('Requires Save diagnostic figures for each trace. This setting can be changed during a run.')
+        self.show_live_plots.setChecked(True)
+        page.addWidget(self.show_live_plots)
+        self.live_plots=LivePlots(self,self.show_live_plots)
         stats=QHBoxLayout(); self.stats={}; self.stats_boxes={}
         for key,label in [('raw_files','Raw files'),('raw_trace_count','Raw traces'),('response_files','Response files'),('hdf5_files','HDF5 files'),('trace_count','HDF5 traces')]:
             box=QGroupBox(label); lay=QVBoxLayout(box); value=QLabel('—'); value.setObjectName('stat'); lay.addWidget(value); stats.addWidget(box); self.stats[key]=value; self.stats_boxes[key]=box
@@ -698,6 +706,7 @@ class Window(QMainWindow):
         self.worker=Work(function); self.worker.progress.connect(self.on_progress); self.worker.result.connect(on_result); self.worker.error.connect(self.error)
         self.worker.finished.connect(self.finish_worker); self.scan_button.setEnabled(False); self.open_button.setEnabled(False); self.new_button.setEnabled(False); self.overview_run.setEnabled(False); self.worker.start()
     def finish_worker(self):
+        self.live_plots.finish()
         self.scan_button.setEnabled(True); self.open_button.setEnabled(True); self.new_button.setEnabled(True); self.pause_button.setEnabled(False)
         self.custom_button.setEnabled(True)
         self.overview_run.setEnabled(True)
@@ -787,6 +796,11 @@ class Window(QMainWindow):
             self.nav.setCurrentRow(RESULTS_PAGE)
             self.statusBar().showMessage('Example complete. Choose Compare sample results to check this run against the reference.')
     def on_progress(self,event):
+        if isinstance(event,dict) and event.get('type')=='figure_ready':
+            self.live_plots.present(event)
+            return
+        if isinstance(event,dict) and event.get('type')=='stage_started':
+            self.live_plots.finish()
         message=event.get('message',str(event)) if isinstance(event,dict) else str(event)
         if message.startswith('SIGNALQC_EVENT '):
             try:

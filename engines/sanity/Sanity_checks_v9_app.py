@@ -156,8 +156,9 @@ def _source_state(frame,config):
 
 def _bound_inputs(frame,config):
     files=[HERE/'Sanity_checks_v5_app.py',HERE/'exact_reader.py',Path(__file__),
-           HERE/'scipy_signal_compat_v1.py',
-           APP/'engines'/'acceptreject'/'hdf5_reader_v10_app.py',APP/'signalqc'/'data.py',
+           HERE/'scipy_signal_compat_v1.py',HERE/'utc_groups.py',
+           APP/'engines'/'acceptreject'/'utc_alignment.py',
+           APP/'engines'/'acceptreject'/'hdf5_reader_v11_ncm.py',APP/'signalqc'/'data.py',
            Path(config['filtering_metadata']).resolve()]
     if config.get('station_catalog'):files.append(Path(config['station_catalog']).resolve())
     return {'content':{str(p):file_hash(p) if p.is_file() else 'missing' for p in files},

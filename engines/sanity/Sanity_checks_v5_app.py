@@ -456,7 +456,54 @@ def multi_event_metrics(acc_g, dt, threshold_diff=10.3, p_rel=None, s_rel=None):
 
     return flag, d1, d2, suppressed_by_S
 
-def read_acc_window_mps2(h5_path, row):
+def _raw_start_ns(row, h5_for):
+    from engines.sanity.utc_groups import utc_ns
+    for key in ('starttime.s', 'record_start_time', 'start_time'):
+        try:
+            return utc_ns(row[key])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            pass
+    import h5py
+    with h5py.File(h5_for(row), 'r') as h5:
+        trace=h5[str(row['event_id'])][str(row['trace.id'])]
+        return utc_ns(trace.attrs['start_time'])
+
+
+def _window_samples(row):
+    if str(row.get('trim_start_sample','')).strip() not in ('','nan','None') and str(row.get('trim_npts','')).strip() not in ('','nan','None'):
+        offset, count=float(row['trim_start_sample']), int(float(row['trim_npts']))
+        if offset>=0 and count>0:
+            return offset, count
+    # Older filtering tables use relative time in seconds and rounded bounds.
+    dt=float(row['timeStep'])
+    start, end=float(row['windowStart']), float(row['windowEnd'])
+    if not (dt>0 and end>start>=0):
+        raise ValueError('Invalid filtering window')
+    begin=round(start/dt)
+    return begin, max(1, round(end/dt)-begin)
+
+
+def _check_interval(row, h5_for):
+    from engines.sanity.utc_groups import utc_ns
+    try:
+        start=utc_ns(row['utc_start'])-round(float(row['utc_offset'])*1e9)
+    except (KeyError,ValueError,TypeError,OverflowError):
+        start=_raw_start_ns(row,h5_for)
+    try:
+        offset,size=_window_samples(row)
+        dt=float(row['timeStep'])
+    except (KeyError,ValueError,TypeError,OverflowError):
+        # PGA-only inputs can lack trimming metadata. Match their raw support.
+        import h5py
+        with h5py.File(h5_for(row),'r') as h5:
+            trace=h5[str(row['event_id'])][str(row['trace.id'])]
+            size=len(trace['acceleration_waveform'])
+            dt=1/float(trace.attrs['sampling_rate'])
+            offset=0
+    return start+round(offset*dt*1e9),start+round((offset+size-1)*dt*1e9)
+
+
+def read_acc_window_mps2(h5_path, row, *, diagnostic=False):
     """
     Use hdf5_reader_v7.hdf5_acceleration (same as in your R code)
     to get the full acceleration trace [m/s^2], then trim to the
@@ -471,16 +518,20 @@ def read_acc_window_mps2(h5_path, row):
     acc = np.asarray(acc, dtype=float)
 
     dt = float(row["timeStep"])
-    w_start = float(row["windowStart"])
-    w_end = float(row["windowEnd"])
-
-    n = len(acc)
-    i0 = int(round(w_start / dt))
-    i1 = int(round(w_end / dt))
-    i0 = max(0, min(i0, n - 1))
-    i1 = max(i0 + 1, min(i1, n))
-
-    return acc[i0:i1], dt
+    from engines.acceptreject.utc_alignment import align_array
+    if diagnostic:
+        # Preserve the established single-trace checks (3–5): zero-based
+        # rounded, end-exclusive windows on the common pre-filter grid.
+        # Only paired comparisons use the exact Stage 2 trimmed endpoints.
+        shift = float(row.get("utc_offset", 0.0))
+        if not math.isfinite(shift):
+            shift = 0.0
+        first = max(0, round((float(row["windowStart"]) - shift) / dt))
+        stop = round((float(row["windowEnd"]) - shift) / dt)
+        offset, count = shift / dt + first, max(1, stop - first)
+    else:
+        offset, count = _window_samples(row)
+    return align_array(acc, offset, min(count, math.floor(len(acc)-offset+1e-7))), dt
 
 def fas_median_ratio_for_pair(row_hh, row_hn, h5_path,
                               base_fmin=0.3, base_fmax=20.0):
@@ -496,14 +547,13 @@ def fas_median_ratio_for_pair(row_hh, row_hn, h5_path,
     acc_hh, dt1 = read_acc_window_mps2(h5_path, row_hh)
     acc_hn, dt2 = read_acc_window_mps2(h5_path, row_hn)
 
-    if len(acc_hh) < 10 or len(acc_hn) < 10:
-        return np.nan
-    if not np.isclose(dt1, dt2):
-        return np.nan
-
-    n = min(len(acc_hh), len(acc_hn))
-    acc_hh = np.asarray(acc_hh[:n], dtype=float)
-    acc_hn = np.asarray(acc_hn[:n], dtype=float)
+    from engines.sanity.utc_groups import common_samples
+    from engines.acceptreject.utc_alignment import align_array
+    t1 = _check_interval(row_hh, lambda _: h5_path)[0]
+    t2 = _check_interval(row_hn, lambda _: h5_path)[0]
+    offset1, offset2, n = common_samples(t1, t2, len(acc_hh), len(acc_hn), dt1, dt2)
+    acc_hh = align_array(acc_hh, offset1, n)
+    acc_hn = align_array(acc_hn, offset2, n)
 
     # Remove means (same preprocessing for both)
     acc_hh -= acc_hh.mean()
@@ -815,7 +865,7 @@ def run(config, progress=None, cancelled=None):
             if not np.isfinite(dt) or dt<=0: raise ValueError('Invalid sampling interval')
             if not (np.isfinite(row['windowStart']) and np.isfinite(row['windowEnd']) and row['windowEnd']>row['windowStart']>=0):
                 raise ValueError('Invalid trimming window')
-            acc,dt=read_acc_window_mps2(h5,row)
+            acc,dt=read_acc_window_mps2(h5,row,diagnostic=True)
             if len(acc)<10 or not np.isfinite(acc).all(): raise ValueError('Window is too short or has non-finite samples')
         except Exception as e: note(i,'Waveform checks: '+str(e)); continue
         if enabled & set('34'):
@@ -862,8 +912,8 @@ def run(config, progress=None, cancelled=None):
              df['component'].astype(str).str.strip().eq(''))
     if partial.any():
         import importlib.util
-        reader_path=Path(__file__).resolve().parent.parent/'acceptreject'/'hdf5_reader_v10_app.py'
-        spec=importlib.util.spec_from_file_location('signalqc_identity_reader_v10_sanity',reader_path)
+        reader_path=Path(__file__).resolve().parent.parent/'acceptreject'/'hdf5_reader_v11_ncm.py'
+        spec=importlib.util.spec_from_file_location('signalqc_identity_reader_v11_sanity',reader_path)
         reader=importlib.util.module_from_spec(spec); spec.loader.exec_module(reader)
         associations={}
         for i,row in df.loc[partial].iterrows():
@@ -885,32 +935,27 @@ def run(config, progress=None, cancelled=None):
                 df.at[i,'__sc_identity_incomplete']=True
                 note(i,'Component association unavailable: '+str(exc))
         base_keys+=['__sc_identity']
-    # Distinct recordings at the same station must not enter one component set.
-    # Match starts within one sample, retaining HH/HN pairs across instruments.
+    # Match overlapping UTC windows, including HH/HN instruments, without
+    # assuming the first raw sample coincides across components.
+    from engines.sanity.utc_groups import component_sets
     df['__sc_recording']=''
     for _,station_group in df.groupby(base_keys,dropna=False):
-        timed=[]; unknown=[]
+        timed=[]
         for i,row in station_group.iterrows():
-            start=row.get('starttime.s',row.get('record_start_time',row.get('start_time','')))
+            df.at[i,'__sc_recording']='isolated_'+str(i)
+            if str(row.get('stage2_status','')) in ('error','pending','skipped') or not has_valid_trace_id(row['trace.id']):
+                continue
             try:
-                if not str(start).strip():
-                    import h5py
-                    with h5py.File(h5_for(row),'r') as f: start=f[str(row['event_id'])][str(row['trace.id'])].attrs.get('start_time','')
-                if isinstance(start,bytes): start=start.decode('utf-8')
-                timestamp=pd.Timestamp(start)
-                if pd.isna(timestamp): raise ValueError('No start time')
-                step=float(row.get('timeStep',.01))
-                timed.append((timestamp.value,i,step if np.isfinite(step) and step>0 else .01))
-            except Exception: unknown.append(i)
-        anchor=None; group_no=-1; step0=.01
-        for timestamp,i,step in sorted(timed):
-            if anchor is None or timestamp-anchor>max(step,step0)*1e9+1:
-                group_no+=1; anchor=timestamp; step0=step
-            df.at[i,'__sc_recording']=str(group_no)
-        ambiguous=bool(unknown and station_group.loc[unknown,'component'].duplicated().any())
-        for i in unknown:
-            df.at[i,'__sc_recording']='unknown_'+str(i) if ambiguous else 'unknown'
-            if ambiguous: note(i,'Repeated components without recording start times cannot be grouped safely')
+                first,last=_check_interval(row,h5_for)
+                timed.append((first,last,str(row['component']).strip().upper(),i))
+            except Exception as exc:
+                df.at[i,'__sc_identity_incomplete']=True
+                if enabled & set('27'): note(i,'UTC interval unavailable: '+str(exc))
+        for group_no,(indices,ambiguous) in enumerate(component_sets(timed)):
+            if ambiguous:
+                df.loc[indices,'__sc_identity_incomplete']=True
+            else:
+                df.loc[indices,'__sc_recording']=str(group_no)
     keys=base_keys+['__sc_recording']
     for _,group in df.groupby(keys,dropna=False):
         valid=group[group['trace.id'].apply(has_valid_trace_id)]

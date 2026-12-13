@@ -34,6 +34,7 @@ source_python("GRscore.py")
 source_python("SVscore.py")
 source_python("NNscore.py")
 source_python("hdf5_reader_v11_ncm.py")
+utc <- import_from_path("utc_alignment", path=engine_dir)
 source("ARF.R")
 source("IM20.R")
 source("IM21.R")
@@ -85,6 +86,15 @@ app_group_artifacts <- function(output,checkpoint_path,figure_path,group_key,eve
     checkpoint_rds=checkpoint_path,output_csv=group_csv,figure_path=figure_path,
     processing_signature=config$processing_signature),file.path(group_dir,paste0(group_key,".json")),
     auto_unbox=TRUE,pretty=TRUE)
+  # The plot device is closed and this group's artifacts are complete.
+  if (save_figures && nzchar(figure_path)) try({
+    label <- paste(output$event_id[1], output$network[1], output$station[1],
+                   paste(output$component, collapse=" / "))
+    decision <- if (isTRUE(as.logical(output$acrjfinal3[1]))) "accepted" else "rejected"
+    cat("SIGNALQC_PREVIEW ", jsonlite::toJSON(list(plot=basename(figure_path),
+        label=label, decision=decision), auto_unbox=TRUE), "\n", sep="")
+    flush(stdout())
+  }, silent=TRUE)
 }
 
 ensure_len <- function(x, n, fill = NA) {
@@ -377,7 +387,7 @@ mag[j] = event_mag
               event_id=as.character(eventid),trace_ids=as.list(as.character(traces)),rec_ids=as.list(as.numeric(ids)),
               group_key=legacy_key,valid=valid,context_rds=context_path)
             if (valid) prepared_traces <- c(prepared_traces,traces) else app_status(eventid,traces,"skipped",
-              "requires_unambiguous_aligned_three_component_group_with_equal_sample_rates")
+              "requires_unambiguous_overlapping_three_component_group_with_equal_sample_rates")
           }
           app_status(eventid,setdiff(app_event_traces,prepared_traces),"skipped",
                      "no_complete_group_or_estimated_arrival_outside_record",only_pending=TRUE)
@@ -394,7 +404,7 @@ mag[j] = event_mag
           acfilename <- as.numeric(selected_ids)
           group_traces <- ts.info$trace.id[match(acfilename, ts.info$rec_id)]
           if (!isTRUE(attr(selected_ids,"valid"))) {
-            app_status(eventid, group_traces, "skipped", "requires_unambiguous_aligned_three_component_group_with_equal_sample_rates")
+            app_status(eventid, group_traces, "skipped", "requires_unambiguous_overlapping_three_component_group_with_equal_sample_rates")
             next
           }
           group_key <- app_checkpoint_key(h5files[ii], eventid, as.list(group_traces), save_figures)
@@ -413,22 +423,34 @@ mag[j] = event_mag
           if(length(acfilename) == 3){
             if (save_figures) png(figure_path,width=1800,height=1400,res=150) else pdf(file=NULL)
             par(mfrow = c(3, 1), pty = "m", mar=c(3,4,4,3),las=1)
+            # Preserve original timestamps in exported metadata. Screen and compare
+            # the three channels at identical UTC instants on their shared interval.
+            triplet <- ts.info[match(acfilename,ts.info$rec_id), , drop=FALSE]
+            source_acc <- lapply(1:3, function(k) {
+              hdf5_acceleration(h5files[ii],triplet$eventid[k],triplet$station[k],
+                                triplet$component[k],triplet$trace.id[k])
+            })
+            grid <- utc$plan(as.list(triplet$recstime),as.list(lengths(source_acc)),triplet$delta[1])
+            utc_offsets <- as.numeric(unlist(grid$offsets))
             for(jj in 1:3){#jj=1
               print(jj)
               rec_id = acfilename[jj]
-              subts.info = ts.info[ts.info$rec_id == rec_id,]
-
-              acc = hdf5_acceleration(h5files[ii], subts.info$eventid, subts.info$station, subts.info$component,subts.info$trace.id)
+              subts.info = triplet[jj, , drop=FALSE]
+              shift <- utc_offsets[jj] / subts.info$delta
+              acc <- as.numeric(utc$align_array(source_acc[[jj]],shift,grid$count))
               print(paste(j," over ",nrec,sep=""))
 
               rawpga = max(abs(acc))
-              accuniq = length(unique(acc))
+              # Measure digitizer resolution before any fractional shift.
+              native_first <- ceiling(shift - 1e-7) + 1L
+              native_last <- floor(shift + grid$count - 1 + 1e-7) + 1L
+              accuniq <- length(unique(source_acc[[jj]][native_first:native_last]))
               count = length(acc)
               rejectreason = NA
               hypdist=subts.info$hyp
               magnitude = subts.info$mag
               str_eqtime = strptime(subts.info$eqtime, "%Y-%m-%d %H:%M:%OS")
-              str_recstime = strptime(subts.info$recstime, "%Y-%m-%d %H:%M:%OS")
+              str_recstime <- app_time(grid$start)
 
               #When the record information is missing (2023/09/14)
               if(is.na(hypdist)) stop("Missing hypocentral distance")
@@ -468,9 +490,9 @@ mag[j] = event_mag
               meta$event_id[rec_id] = subts.info$eventid
               meta$timeStep[rec_id] = as.numeric(dt)
               meta$rawpga[rec_id] <- as.numeric(rawpga)
-              meta$count[rec_id] <- as.numeric(count)
+              meta$count[rec_id] <- length(source_acc[[jj]])
               meta$accuniq[rec_id] <- as.numeric(accuniq)
-              meta$parr[rec_id] <- as.numeric(parr)
+              meta$parr[rec_id] <- as.numeric(parr + utc_offsets[jj])
               meta$network[rec_id] <- subts.info$network
               meta$station[rec_id] <- subts.info$station
               meta$location[rec_id] <- subts.info$location
@@ -635,7 +657,7 @@ legend("topright", title = acrjfinal,
                 }# end parr bounds
 
                 # ---- Save results back to meta ----
-                meta$parr[rec_id]   <- as.numeric(parr)
+                meta$parr[rec_id]   <- as.numeric(parr + utc_offsets[jj])
                 for (k in 1:8) {
                   meta[[paste0("acrj",k)]][rec_id]  <- as.numeric(acrj[k])
                   meta[[paste0("score",k)]][rec_id] <- as.numeric(score[k])
@@ -856,6 +878,9 @@ names(output) <- c(
             output <- output[,!grepl("^meta[.].*[.]acfilename[.]$",names(output)),drop=FALSE]
             output$trace_id <- safe_get(meta,"trace_id",valid_rows)
             output$source_file <- rep(config$input_hdf5,nrow(output))
+            output$utc_start <- grid$start
+            output$utc_offset <- utc_offsets[match(output$trace_id, triplet$trace.id)]
+            output$utc_count <- grid$count
             output$channel <- output$component
             output$epidis <- safe_get(meta,"epidis",valid_rows)
             output$epicentral_distance_km <- output$epidis

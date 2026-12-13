@@ -20,6 +20,7 @@ import pandas as pd
 ENGINE=Path(__file__).resolve().parent
 APP=ENGINE.parents[1]
 sys.path.insert(0,str(APP)); sys.path.insert(0,str(ENGINE))
+from signalqc.figure_names_v1 import emit_plot_preview
 from signalqc.project import ProjectLock,atomic_json,filesystem_path
 from signalqc.figure_names_v1 import figure_destination
 import worker_runtime_v1 as runtime
@@ -99,6 +100,9 @@ def _launch(job,emit):
         finished_traces=0
         for line in process.stdout:
             log.write(line); log.flush()
+            if line.startswith('SIGNALQC_PREVIEW '):
+                emit_plot_preview(line,folder,'acceptreject',job['worker_id'],emit)
+                continue
             if line.startswith('SIGNALQC '):
                 emit(dict(type='group_progress',worker_id=job['worker_id'],message=line.strip()))
                 done=re.match(r'SIGNALQC (?:accepted|rejected) event=\S+ traces=(\d+)',line)

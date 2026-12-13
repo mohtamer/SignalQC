@@ -57,7 +57,7 @@ source("corner_selection_v2_app.R")
 signature <- cfg$coordinator_signature %or% io$run_signature(h5file, metafile, jsonlite::toJSON(cfg, auto_unbox = TRUE, null = "null", digits = NA))
 if (!grepl("^[a-f0-9]{64}$", signature)) stop("Invalid processing signature")
 normalized <- io$prepare_metadata(h5file, metafile, outfolder)
-identity_columns <- c("event_id", "trace_id", "trace.id", "network", "location", "station", "component", "starttime.s", "rec_id", "group_id", "metadata_error", "stage2_error", "method_errors", "figure_avd", "figure_fas", "method_corners", "rejection_reasons", "corner_fallback", "identity_group", "identity_grouping_status", "identity_status", "missing_identity_fields")
+identity_columns <- c("utc_start", "event_id", "trace_id", "trace.id", "network", "location", "station", "component", "starttime.s", "rec_id", "group_id", "metadata_error", "stage2_error", "method_errors", "figure_avd", "figure_fas", "method_corners", "rejection_reasons", "corner_fallback", "identity_group", "identity_grouping_status", "identity_status", "missing_identity_fields")
 text_classes <- setNames(rep("character", length(identity_columns)), identity_columns)
 read_metadata <- function(path) {
   headers <- names(read.csv(path, nrows = 0, check.names = FALSE))
@@ -65,7 +65,7 @@ read_metadata <- function(path) {
 }
 ts.info <- read_metadata(normalized)
 ts.info$metadata_error[is.na(ts.info$metadata_error)] <- ""
-for (name in c("fcHP", "fcLP", "windowStart", "windowEnd", "PStart", "SStart", "SEnd", "CStart", "pga", "parr1", "SNRave")) ts.info[[name]] <- NA_real_
+for (name in c("fcHP", "fcLP", "windowStart", "windowEnd", "PStart", "SStart", "SEnd", "CStart", "pga", "parr1", "SNRave", "trim_start_sample", "trim_npts")) ts.info[[name]] <- NA_real_
 ts.info$rejectreason3filter <- "accepted"
 ts.info$stage2_status <- "pending"
 ts.info$stage2_error <- ""
@@ -117,14 +117,14 @@ figure_name <- function(event, trace, kind) {
 refine_arrival <- function(indices) {
   rows <- ts.info[indices, , drop = FALSE]
   picks <- numeric()
-  compatible <- length(indices) == 3L && all(is.finite(number(rows$count))) && diff(range(number(rows$count))) < 10
+  compatible <- length(indices) == 3L && all(number(rows$utc_count) > 1) && !any(nzchar(rows$metadata_error))
   if (compatible) {
     for (index in indices) {
       row <- ts.info[index, , drop = FALSE]
-      p0 <- number(row$parr); dt <- number(row$timeStep)
+      p0 <- number(row$parr) - number(row$utc_offset); dt <- number(row$timeStep)
       if (!is.finite(p0) || p0 <= 0 || !is.finite(dt) || dt <= 0 || nzchar(row$metadata_error)) next
       tryCatch({
-        raw <- number(io$read_acceleration(h5file, as.character(row$event_id), row$trace_id)) / 9.80665
+        raw <- number(io$read_acceleration(h5file, as.character(row$event_id), row$trace_id, row$utc_offset, row$utc_count, dt)) / 9.80665
         if (!valid_trace(raw)) stop("Invalid trace in arrival refinement")
         accts <- Filter(ts(raw, delta = dt), 1, 20, "C", TRUE)[[2]]
         picks <- c(picks, p0)
@@ -143,21 +143,21 @@ refine_arrival <- function(indices) {
   }
   picks <- picks[is.finite(picks) & picks > 0]
   if (length(picks)) return(max(4.99, median(picks)) - 3)
-  base <- number(rows$parr[1])
+  base <- number(rows$parr[1]) - number(rows$utc_offset[1])
   if (is.finite(base)) return(max(2, base - 3))
   NA_real_
 }
 
-process_trace <- function(row) {
+process_trace <- function(row, common_hyp, common_mag) {
   eventid <- as.character(row$event_id); trace.id <- row$trace_id
   dt <- number(row$timeStep); npts <- number(row$count)
   if (nzchar(row$metadata_error)) stop(row$metadata_error)
   if (!is.finite(dt) || dt <= 0 || !is.finite(row$parr1)) stop("Invalid time step or refined P arrival")
-  acc_g <- number(io$read_acceleration(h5file, eventid, trace.id)) / 9.80665
+  acc_g <- number(io$read_acceleration(h5file, eventid, trace.id, row$utc_offset, row$utc_count, dt)) / 9.80665
   npts <- length(acc_g)
   if (!valid_trace(acc_g)) stop("Bad trace: NaN/Inf, flat, or fewer than 64 samples")
   if (row$parr1 >= (npts - 1) * dt) stop("P arrival is outside the waveform")
-  winout <- windows(number(row$parr1), number(row$hypdis), number(row$magnitude), dt, npts)
+  winout <- windows(number(row$parr1), common_hyp, common_mag, dt, npts)
   if (!all(is.finite(unlist(winout)))) stop("Non-finite processing windows")
   # Preserve v11 one-based trim indices; record the exact sample offset separately.
   first <- max(1L, round(winout[[1]] / dt))
@@ -290,6 +290,12 @@ process_trace <- function(row) {
       row$figure_fas <- faspath
     }, NULL)
   }
+  # Preserve source-relative times in exported columns. The filtered arrays
+  # and their HDF5 timestamps share one exact UTC sample grid.
+  row$trim_start_sample <- (first - 1) + row$utc_offset / dt
+  row$trim_npts <- length(accts)
+  for (field in c("windowStart","windowEnd","PStart","SStart","SEnd","CStart","parr1"))
+    row[[field]] <- row[[field]] + row$utc_offset
   io$write_processed(h5file, processed_h5, eventid, trace.id,
                      number(ts.filt[[1]]), number(ts.filt[[2]]), number(ts.filt[[3]]),
                      dt, as.integer(first - 1), jsonlite::toJSON(as.list(row[1, ]), auto_unbox = TRUE, na = "null", digits = NA), signature)
@@ -328,12 +334,14 @@ for (group in unique(ts.info$group_id)) {
     pending <- pending[selected]
   }
   if (!length(pending)) next
+  common_hyp <- median(number(ts.info$hypdis[indices]))
+  common_mag <- median(number(ts.info$magnitude[indices]))
   arrival <- refine_arrival(indices)
   ts.info$parr1[pending] <- arrival
   for (index in pending) {
     if (cancelled()) break
     emit("trace_started", current = index, total = nrow(ts.info), event_id = ts.info$event_id[index], trace_id = ts.info$trace_id[index])
-    row <- tryCatch(process_trace(ts.info[index, , drop = FALSE]), error = function(e) {
+    row <- tryCatch(process_trace(ts.info[index, , drop = FALSE], common_hyp, common_mag), error = function(e) {
       ts.info$stage2_status[index] <<- "error"
       ts.info$stage2_error[index] <<- conditionMessage(e)
       ts.info$acrjfinal[index] <<- FALSE
@@ -345,6 +353,14 @@ for (group in unique(ts.info$group_id)) {
     checkpoint()
     emit("trace_finished", current = index, total = nrow(ts.info), trace_id = ts.info$trace_id[index],
          status = ts.info$stage2_status[index], error = ts.info$stage2_error[index])
+    # Send only finalized PNG names after the trace checkpoint is complete.
+    if (save_figures && !is.null(row) && nzchar(row$figure_avd)) try({
+      label <- paste(row$event_id, row$network, row$station, row$component)
+      cat("SIGNALQC_PREVIEW ", jsonlite::toJSON(list(plot=basename(row$figure_avd),
+          spectrum=basename(row$figure_fas), label=label, decision=row$stage2_status),
+          auto_unbox=TRUE), "\n", sep="")
+      flush(stdout())
+    }, silent=TRUE)
   }
 }
 checkpoint()

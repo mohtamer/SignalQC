@@ -78,3 +78,30 @@ def figure_destination(folder, row, *, grouped=False, identity=''):
     index[name] = token
     atomic_json(index_path, index)
     return folder / name
+
+
+def emit_plot_preview(line, folder, stage, worker_id, emit):
+    """Forward only finished PNGs from this worker's own Figure directory."""
+    import json
+    try:
+        item = json.loads(line[len('SIGNALQC_PREVIEW '):])
+        root = Path(folder).resolve()
+        def completed_png(subfolder, value):
+            if not value or not isinstance(value, str) or Path(value).name != value:
+                return ''
+            directory = root / 'Figure' / subfolder
+            image = (directory / value).resolve()
+            if image.parent != directory or image.suffix.lower() != '.png' or not image.is_file():
+                return ''
+            return str(image)
+        avd = completed_png('AVD' if stage == 'filtering' else '', item['plot'])
+        if not avd:
+            return
+        fas = completed_png('FAS', item.get('spectrum')) if stage == 'filtering' else ''
+        event = dict(type='figure_ready', stage=stage, worker_id=worker_id,
+                     plot_path=avd, spectrum_path=fas, label=str(item['label']),
+                     decision=str(item['decision']))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        # A missing preview must never affect the scientific outputs.
+        return
+    emit(event)

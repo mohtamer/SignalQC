@@ -33,7 +33,7 @@ from obspy import UTCDateTime
 from obspy.geodetics import gps2dist_azimuth
 import pandas as pd
 
-VERSION = "10.2-ncm"
+VERSION = "10.4-ncm"
 # The bundled evalresp library has shared native state. Concurrent deconvolution
 # produced different acceleration samples in the real-data parity test. Keep the
 # original remove_response call atomic; other preparation and stage workers remain.
@@ -444,6 +444,8 @@ class ResponseEntry:
     longitude: float
     elevation: float
     source: str
+    single_station: bool = False
+    sample_rate: float = math.nan
 
 
 def _load_responses(files, progress, cancelled):
@@ -457,6 +459,8 @@ def _load_responses(files, progress, cancelled):
                 inventory = obspy.read_inventory(str(path))
             from obspy.io.xseed.core import _is_resp
             is_resp = _is_resp(str(path))
+            # A RESP file may include a separate station block per channel.
+            single_station = len({(net.code, sta.code) for net in inventory for sta in net}) == 1
             for note in caught:
                 issues.append({"kind": "response_warning", "file": str(path), "message": str(note.message)})
             loaded += 1
@@ -482,7 +486,8 @@ def _load_responses(files, progress, cancelled):
                                 lat, lon, elev = coordinate(cha.latitude), coordinate(cha.longitude, False), _number(cha.elevation)
                             except ValueError as exc:
                                 issues.append({"kind": "inventory_coordinates", "file": str(path), "message": str(exc)})
-                        entry = ResponseEntry(seed_id, start, end, selected, cha.response, lat, lon, elev, str(path))
+                        entry = ResponseEntry(seed_id, start, end, selected, cha.response, lat, lon, elev,
+                                              str(path), single_station, float(cha.sample_rate or math.nan))
                         index.setdefault(seed_id, []).append(entry)
                         epochs += 1
         except Exception as exc:
@@ -491,20 +496,44 @@ def _load_responses(files, progress, cancelled):
     return index, issues, loaded, epochs
 
 
-def _response_for(trace, index):
-    candidates=[e for e in index.get(trace.id,[]) if (e.start is None or e.start<=trace.stats.starttime) and (e.end is None or e.end>=trace.stats.endtime)]
-    if not candidates:return None,"No response matching network, station, location, channel and entire trace epoch."
-    def priority(entry):
-        path=Path(entry.source);parts={p.lower() for p in path.parts}
-        return (10 if "old" in parts else 0)+(2 if "_channel_files" in parts else 0)+(0 if path.suffix.lower() in {".xml",".stationxml",".dataless",".xseed"} else 1)
-    best=min(priority(e) for e in candidates)
-    candidates=[e for e in candidates if priority(e)==best]
-    unique=[]
-    for entry in candidates:
-        if not any(entry.response==old.response for old in unique):unique.append(entry)
-    if len(unique)!=1:return None,f"{len(unique)} conflicting responses at the same NCM source priority match {trace.id}; review the response library."
-    return unique[0],""
+def _response_candidates(trace, index):
+    """Rank responses valid for the exact channel and entire original recording."""
+    candidates = [e for e in index.get(trace.id, [])
+                  if (e.start is None or e.start.ns <= trace.stats.starttime.ns)
+                  and (e.end is None or e.end.ns >= trace.stats.endtime.ns)]
+    if not candidates:
+        return [], "No response matching network, station, location, channel and entire trace epoch."
+    rate = trace.stats.sampling_rate
+    compatible = [e for e in candidates if not math.isfinite(e.sample_rate) or
+                  math.isclose(e.sample_rate, rate, rel_tol=1e-6)]
+    if not compatible:
+        return [], f"No matching response at the waveform sampling rate ({rate:g} Hz)."
 
+    def priority(entry):
+        path = Path(entry.source)
+        parts = {p.casefold() for p in path.parts}
+        return (path.suffix.casefold() != ".resp", not entry.single_station,
+                -entry.start.ns if entry.start is not None else math.inf,
+                "old" in parts, "_channel_files" in parts, entry.source.casefold(), entry.source)
+    return sorted(compatible, key=priority), ""
+
+
+def _response_for(trace, index):
+    candidates, error = _response_candidates(trace, index)
+    return (candidates[0] if candidates else None), error
+
+
+def _corrected_acceleration(trace, response):
+    # A failed attempt can modify its working copy. Always start from original counts.
+    corrected = trace.copy()
+    with _RESPONSE_REMOVAL_LOCK:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            corrected.remove_response(inventory=response.inventory, output="ACC", plot=False)
+            acceleration = corrected.data.astype(np.float32)
+    if not acceleration.size or acceleration.shape != trace.data.shape or not np.isfinite(acceleration).all():
+        raise ValueError("Response removal generated invalid acceleration samples")
+    return acceleration, caught
 
 
 def _filename_key(value):
@@ -578,8 +607,43 @@ def _prepare(task, index, stations, config):
     issues = []
     def note(kind, message):
         issues.append({"kind": kind, "file": str(path), "trace_id": key, "message": message})
-    response, error = _response_for(trace, index)
-    meta, station_error = _station_meta(trace, stations, response)
+    candidates, error = _response_candidates(trace, index)
+    response = None
+    attempts = 0
+    acceleration = np.array([], dtype=np.float32)
+    status = "raw_only"
+    if config.get("remove_response", True):
+        if not candidates:
+            status = "response_missing_or_ambiguous"
+            note("response_match", error)
+        else:
+            failures = []
+            for attempts, candidate in enumerate(candidates, 1):
+                try:
+                    acceleration, caught = _corrected_acceleration(trace, candidate)
+                except Exception as exc:
+                    failures.append(f"{candidate.source} ({candidate.start}): {exc}")
+                    continue
+                response = candidate
+                status = "response_removed"
+                if failures:
+                    note("response_fallback", " | ".join(failures) + f" | Used {response.source}")
+                for warning in caught:
+                    note("response_removal_warning", str(warning.message))
+                break
+            if response is None:
+                status = "response_failed"
+                note("response_error", " | ".join(failures))
+    elif config.get("input_units") in {"m/s^2", "m/s2", "m/s²", "cm/s^2", "cm/s2", "g"}:
+        factor = {"cm/s^2": .01, "cm/s2": .01, "g": 9.80665}.get(config["input_units"], 1)
+        acceleration = (np.asarray(trace.data, dtype=np.float64) * factor).astype(np.float32)
+        status = "declared_acceleration"
+
+    # RESP lacks geographic information. A matching inventory may still
+    # provide station coordinates without changing the calibration.
+    location_entry = next((e for e in candidates if math.isfinite(e.latitude) and
+                           math.isfinite(e.longitude)), None)
+    meta, station_error = _station_meta(trace, stations, location_entry)
     if station_error:
         note("station_metadata", station_error)
     epi, hyp = distances(event["latitude"], event["longitude"], event["depth"], meta["latitude"], meta["longitude"], meta["elevation"])
@@ -589,6 +653,9 @@ def _prepare(task, index, stations, config):
                 epicentral_distance_km=epi, hypocentral_distance_km=hyp, elevation_units="m", distance_units="km",
                 hypocentral_distance_convention="epicentral_depth_no_elevation",
                 response_file=response.source if response else "", raw_units=str(config.get("input_units", "counts")), acceleration_units="m/s^2",
+                response_attempt_count=attempts, response_candidate_count=len(candidates),
+                response_valid_from=utc_iso(response.start) if response and response.start is not None else "",
+                response_valid_to=utc_iso(response.end) if response and response.end is not None else "",
                 raw_source_format=str(trace.stats.get("_format", "")),
                 event_association_method=event.get("association_method",""),event_association_count=event.get("association_event_count",1))
     missing_identity = [name for name in ("network", "station", "channel") if not str(trace.stats.get(name, ""))]
@@ -600,34 +667,6 @@ def _prepare(task, index, stations, config):
         note("missing_network", "Waveform network is empty; preserved empty and never replaced with NE.")
     if not math.isfinite(hyp) or not math.isfinite(event["magnitude"]):
         note("incomplete_stage_metadata", "Magnitude or hypocentral distance is missing; processing stages may require metadata correction.")
-    acceleration = np.array([], dtype=np.float32)
-    status = "raw_only"
-    if config.get("remove_response", True):
-        if response is None:
-            status = "response_missing_or_ambiguous"
-            note("response_match", error)
-        else:
-            try:
-                corrected = trace.copy()
-                with _RESPONSE_REMOVAL_LOCK:
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always")
-                        # Equivalent to v7.3 attach_response + remove_response; explicit
-                        # inventory avoids the deprecation without changing deconvolution.
-                        corrected.remove_response(inventory=response.inventory, output="ACC", plot=False)
-                for warning in caught:
-                    note("response_removal_warning", str(warning.message))
-                if not np.all(np.isfinite(corrected.data)):
-                    raise ValueError("Response removal generated non-finite samples")
-                acceleration = corrected.data.astype(np.float32)
-                status = "response_removed"
-            except Exception as exc:
-                status = "response_failed"
-                note("response_error", str(exc))
-    elif config.get("input_units") in {"m/s^2", "m/s2", "m/s²", "cm/s^2", "cm/s2", "g"}:
-        factor = {"cm/s^2": .01, "cm/s2": .01, "g": 9.80665}.get(config["input_units"], 1)
-        acceleration = (np.asarray(trace.data, dtype=np.float64) * factor).astype(np.float32)
-        status = "declared_acceleration"
     meta["ingestion_status"] = status
     meta["ready_for_processing"] = bool(len(acceleration) and math.isfinite(hyp) and math.isfinite(event["magnitude"]))
     return event, key, np.asarray(trace.data), acceleration, meta, str(path), issues

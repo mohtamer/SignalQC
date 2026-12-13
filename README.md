@@ -36,7 +36,7 @@ Repository: [github.com/mohtamer/SignalQC](https://github.com/mohtamer/SignalQC)
 
 ## Start here
 
-**[Download the complete Windows app](https://github.com/mohtamer/SignalQC/releases/download/v2026.11.14/SignalQC_Public_2026-11-14.zip)** for offline use. Extract it, open **Launch SignalQC.cmd**, and press **Run example** on the **Overview** screen.
+**[Download the complete Windows app](https://github.com/mohtamer/SignalQC/releases/download/v2026.12.14/SignalQC_Public_2026-12-14.zip)** for offline use. Extract it, open **Launch SignalQC.cmd**, and press **Run example** on the **Overview** screen.
 
 | Package | How to open it | What you need |
 |---|---|---|
@@ -107,6 +107,12 @@ Raw-event association tries normalized catalogue filenames first. For unmatched 
 If recordings are in instrument counts, supply the correct RESP, dataless SEED or StationXML response files and enable response removal. If recordings are already calibrated acceleration, choose the correct input units and disable response removal. Renaming counts as acceleration does not calibrate a waveform.
 
 ## Processing choices and outputs
+
+With diagnostic figures enabled, the live plot window updates after each screening group and each filtered channel. Close it to hide the plots without interrupting processing.
+
+For raw counts, SignalQC checks the channel, response validity throughout the recording and any stated sampling rate. It tries `.resp` files first, preferring single-station files and then the latest valid start date within each format group. If conversion fails, it retries with the next compatible response from the original counts.
+
+Screening and filtering align each compatible triplet to its shared UTC interval. Whole-sample offsets use direct slices. Fractional offsets use windowed-sinc interpolation. Original recordings remain unchanged.
 
 - **Stage 1:** eight original quality methods, with the original voting/early-stopping rules. Methods and the vote threshold are selectable. Some individual scores can be blank because early stopping made further evaluation unnecessary.
 - **Stage 2:** the selected SNR–Kishida, empirical, displacement–Ancheta, Guo and Hussein/Kishida methods. Guo runs in Python; MATLAB is not required. **USGS remains disabled.** Missing valid corner estimates use the configured fallbacks and are reported.

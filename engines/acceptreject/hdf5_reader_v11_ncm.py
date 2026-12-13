@@ -149,7 +149,7 @@ def _build_identity_groups(handle, event_id):
 
     Complete acquisition labels retain the established grouping behavior. For
     partial labels, source/physical or declared association must be supported by
-    aligned timestamps, equal rate and sample count, with no duplicate channel.
+    overlapping UTC windows and equal rates, with no duplicate channel.
     Insufficient or ambiguous evidence isolates exact records rather than choosing
     arbitrary components. Identity tokens are administrative, not physical names.
     """
@@ -175,13 +175,20 @@ def _build_identity_groups(handle, event_id):
                     usable.append(row)
             remaining = sorted(usable, key=lambda row: (row["start_ns"], row["key"]))
             while remaining:
-                anchor = remaining[0]
-                aligned = [row for row in remaining if abs(row["start_ns"]-anchor["start_ns"]) <= max(1/row["rate"], 1/anchor["rate"])*1e9+1]
+                aligned = [remaining[0]]
+                def last_ns(r):
+                    return r["start_ns"] + round((r["size"] - 1) * 1e9 / r["rate"])
+                end = last_ns(aligned[0])
+                for row in remaining[1:]:
+                    if row["start_ns"] > end:
+                        break
+                    aligned.append(row)
+                    end = max(end, last_ns(row))
                 aligned_keys = {row["key"] for row in aligned}
                 remaining = [row for row in remaining if row["key"] not in aligned_keys]
                 channels = [row["meta"]["channel"].upper() for row in aligned]
                 consistent = (len(set(channels)) == len(channels) and
-                              len({row["size"] for row in aligned}) == 1 and
+                              max(r["start_ns"] for r in aligned) < min(map(last_ns, aligned)) and
                               max(1/row["rate"] for row in aligned)-min(1/row["rate"] for row in aligned) < 1e-9)
                 for row in aligned:
                     if not consistent:
@@ -312,7 +319,7 @@ def hdf5_acceleration_meta(hdf5_filename, event_id, station, channel, trace=None
 def app_engine_fingerprint():
     engine = Path(globals().get("__file__", Path.cwd() / "hdf5_reader_v11_ncm.py")).resolve().parent
     code = hashlib.sha256()
-    for name in ("Main AcceptReject_v15_ncm.R", "app_support_v3.R", "hdf5_reader_v11_ncm.py"):
+    for name in ("Main AcceptReject_v16_ncm.R", "utc_alignment.py", "app_support_v3.R", "hdf5_reader_v11_ncm.py"):
         code.update((engine / name).read_bytes())
     return code.hexdigest()
 
