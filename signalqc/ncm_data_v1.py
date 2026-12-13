@@ -208,7 +208,7 @@ def snapshot_tables(config,folder):
 def reference_fingerprint(config):
     from .data import walk_files
     paths=[Path(config[k]) for k in ('event_catalog','station_catalog') if config.get(k)]
-    paths+=list(walk_files(config.get('response_paths',[])))
+    paths+=list(walk_files(config.get('response_paths',[]), inputs=True))
     values=[]
     for path in sorted(set(paths),key=str):
         try:

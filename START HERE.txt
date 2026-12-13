@@ -14,6 +14,7 @@ TRY THE SAMPLE
 On the opening Overview screen, press Run example. The recordings, metadata and settings are already loaded.
 SignalQC checks the inputs, creates a project folder and runs all three stages.
 Results opens when the example finishes. Choose Compare sample results to check it.
+Choose Open results folder to see your files in the project’s Results folder.
 
 For your own recordings, choose Use my own data.
 Overview also offers Reopen last project if you previously saved a project.

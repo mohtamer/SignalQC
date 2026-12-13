@@ -33,6 +33,16 @@ def filesystem_path(path):
     return Path('\\\\?\\' + name)
 
 
+def hide_work_file(folder):
+    """Keep project bookkeeping out of the normal Windows Explorer view."""
+    if os.name == 'nt':
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        flags = kernel.GetFileAttributesW(str(filesystem_path(folder)))
+        if flags != -1 and not flags & 2:
+            kernel.SetFileAttributesW(str(filesystem_path(folder)), flags | 2)
+
+
 def atomic_json(path, value):
     path = filesystem_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,6 +51,8 @@ def atomic_json(path, value):
     try:
         temp.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str), encoding='utf-8')
         os.replace(temp, path)
+        if path.name in ('last_run.json', 'input_scan.json'):
+            hide_work_file(path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -77,6 +89,7 @@ class ProjectLock:
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(self.path, 'a+b')
+        hide_work_file(self.path)
         try:
             if self.path.stat().st_size == 0:
                 self.handle.write(b'0'); self.handle.flush()
@@ -138,6 +151,7 @@ class Project:
             for column in ('output_fingerprint', 'output_dir'):
                 if column not in columns:
                     db.execute(f'ALTER TABLE jobs ADD COLUMN {column} TEXT DEFAULT ""')
+        hide_work_file(self.db_path)
         self.recover()
 
     @contextmanager

@@ -3,7 +3,7 @@
 <h1>SignalQC user guide</h1>
 <p>Developed by Mohamed T. Hussein &amp; Tadahiro Kishida.</p>
 <h2>Run the included example</h2>
-<ol><li>On the opening <b>Overview</b> screen, press <b>Run example</b>. SignalQC checks the preloaded inputs, creates a new project in your user folder, and runs all three stages.</li><li>When <b>Results</b> opens, choose <b>Compare sample results</b> to check the output. Use <b>Review and run → Open project folder</b> to find the files.</li></ol>
+<ol><li>On the opening <b>Overview</b> screen, press <b>Run example</b>. SignalQC checks the preloaded inputs, creates a new project in your user folder, and runs all three stages.</li><li>When <b>Results</b> opens, choose <b>Compare sample results</b> to check the output. Use <b>Open results folder</b> to find the files.</li></ol>
 <p>From <b>Overview</b>, choose <b>Use my own data</b> to select a processing task, or <b>Reopen last project</b> to continue your previous work.</p>
 <p>The May 2013 example contains 18 components from three stations. All 18 pass Stage 1; the recorded sanity-check outcomes are 12 passes and 6 failures. A scientific QC failure is distinct from a processing error. Reference outputs are stored separately in <code>test/reference_results</code>.</p>
 <p>The sample button loads the recorded 0.3 Hz high-pass fallback; the normal new-project default is 0.1 Hz. Both use an 8 Hz low-pass minimum/fallback. Keep the sample settings unchanged when comparing results.</p>
@@ -23,7 +23,7 @@
 <p>Stage 1 applies the original voting and early-stopping rules. Unevaluated scores can therefore be blank. Stage 2 selects corners, filters, trims and corrects the baseline. Guo runs in Python; MATLAB is unnecessary and USGS is disabled. Stage 3 reports each enabled check; check 5 is off by default. Disabled/unavailable checks are not passes.</p>
 <p>Start with two workers, then increase gradually while monitoring memory. Keep active HDF5 work local when possible. Do not process the same files from two computers simultaneously.</p>
 <h2>Results and recovery</h2>
-<p>Results include one consolidated processing workbook per input/group, a processed HDF5 ending in <code>processed_2</code> by default, and optional figures. Select table rows to view linked waveforms or figures.</p>
+<p>Choose <b>Open results folder</b> on <b>Review and run</b> or <b>Results</b> to open the <code>Results</code> folder in your project. Each filename starts with the input name or group and ends with <code>QC results.xlsx</code>, <code>Prepared waveforms.h5</code> or <code>Filtered waveforms.h5</code>, depending on the stages run. Optional plots are in <code>Results/Figures</code>. Select table rows to view linked waveforms or figures.</p>
 <p>To resume, choose <b>Open project</b> and select <code>project.json</code>, then rescan and run with Resume enabled. Keep outputs and checkpoints together. Use the pause control for a safe stop.</p>
 <p>Use <b>Results → Browse existing results folder</b> to view older outputs. <b>View sample reference results</b> opens the supplied reference. The comparison checks identifiers/decisions exactly and numerical values with relative tolerance 10<sup>−7</sup> and absolute tolerance 10<sup>−10</sup>; paths and timestamps are excluded.</p>
 <h2>Opening SignalQC on another computer</h2>

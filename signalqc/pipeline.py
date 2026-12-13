@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from .project import APP_ROOT, Project, ProjectLock, signature, atomic_json
 from .data import walk_files, read_table
 from .results_v2 import publish_results
+from .output_folder import ResultsLayout
 from .method_settings_v1 import method_setting_errors, stage_method_settings
 from .hdf5_profiles_v1 import mapping_for_source, adapter_for_mapping, mapping_files
 
@@ -67,6 +68,7 @@ class Pipeline:
 
     def run(self):
         with ProjectLock(self.project.folder):
+            self.layout=ResultsLayout(self.project.folder)
             self.cancel_file.unlink(missing_ok=True)
             self.project.save(self.config)
             with self.project.connect() as db:
@@ -77,16 +79,23 @@ class Pipeline:
                 atomic_json(self.project.folder/'last_run.json', {'status':'failed','message':str(exc),'run_id':self.run_id})
                 raise
 
+    def _publish(self,stage,source,report):
+        try:
+            self.layout.publish(stage,source,report)
+        except (OSError,ValueError) as exc:
+            report['export_error']=str(exc)
+            self.emit('Could not save all files to Results. Close any open output files and resume. '+str(exc),level='error')
+
     def _target(self, stage, stem, digest, old):
         changed_outputs=bool(old and old.get('status') in ('completed','cached') and self.config.get('resume',True) and not self._cached(old))
         if self.config.get('resume', True) and not changed_outputs and old and old.get('output_dir'):
             prior=Path(old['output_dir']).resolve()
-            if prior.is_relative_to(self.project.folder/'outputs'/stage):
+            if prior.is_relative_to(self.project.folder/'outputs'/stage) or prior.is_relative_to(self.layout.work/'outputs'/stage):
                 return prior
-        name=(stem+'_' if stem else '')+digest[:12]
+        name=digest[:12]
         if not self.config.get('resume',True) or changed_outputs:
             name+='_'+self.run_id
-        return self.project.folder/'outputs'/stage/name
+        return self.layout.work/'outputs'/stage/name
 
     def _run(self):
         from .ncm_data_v1 import snapshot_tables
@@ -94,7 +103,7 @@ class Pipeline:
         stages=self.config.get('stages',[])
         if set(stages).difference(STAGES): raise ValueError('This project requests a processing stage unavailable in the paper edition.')
         if not stages: raise ValueError('Select at least one task to run.')
-        self.config=snapshot_tables(self.config,self.project.folder)
+        self.config=snapshot_tables(self.config,self.layout.work)
         self.emit('Preparing selected workflow.',type='run_started',stages=stages)
         setting_errors=method_setting_errors(self.config)
         if setting_errors: raise ValueError(' '.join(setting_errors))
@@ -109,10 +118,11 @@ class Pipeline:
                     if not mapping.get('enabled'):
                         normalized.append(source)
                         continue
-                    result=adapter_for_mapping(mapping).normalize_hdf5(source,self.project.folder,mapping,
+                    result=adapter_for_mapping(mapping).normalize_hdf5(source,self.layout.work,mapping,
                                           progress=self.progress,cancelled=self.cancelled.is_set)
                     files=[result['output_file']] if result.get('output_file') else []
                     reports.append(dict(result,stage='hdf5_import',input=source,output_files=files))
+                    self._publish('hdf5_import',source,reports[-1])
                     if result.get('status') not in ('failed','cancelled'): normalized.extend(files)
                 except Exception as exc:
                     self.emit(f'HDF5 import failed for {source}: {exc}',level='error')
@@ -145,10 +155,12 @@ class Pipeline:
                     reports.append(result); h5.extend(files)
                 except Exception as e:
                     self.project.update_job(key,'ingestion','raw waveforms',digest,'failed',message=str(e),output_dir=target); raise
+            reports[-1].setdefault('stage','ingestion')
+            self._publish('ingestion',None,reports[-1])
             self.emit('HDF5 preparation finished.',type='stage_finished',stage='ingestion',input='raw waveforms',status=reports[-1].get('status','completed'))
         h5=sorted(set(h5))
         if self.cancelled.is_set():
-            summary={'status':'cancelled','reports':reports,'hdf5_inputs':h5,'run_id':self.run_id}
+            summary={'status':'cancelled','reports':reports,'hdf5_inputs':h5,'results_folder':str(self.layout.root),'run_id':self.run_id}
             atomic_json(self.project.folder/'last_run.json',summary)
             return summary
         if any(x in stages for x in ('acceptreject','filtering','sanity')) and not h5:
@@ -178,10 +190,10 @@ class Pipeline:
             self.emit(Path(path).name+': '+file_status.replace('_',' '),type='file_finished',input=path,status=file_status,
                       reused_only=bool(scientific_states) and all(s in ('cached','skipped','no_accepted_traces') for s in scientific_states),
                       reused_work='cached' in scientific_states)
-        has_issues=any(r.get('status') not in ('completed','cached','no_accepted_traces','skipped') or
+        has_issues=any(r.get('export_error') or r.get('status') not in ('completed','cached','no_accepted_traces','skipped') or
                       (r.get('stage')=='hdf5_import' and bool(r.get('issues'))) for r in reports)
         status='cancelled' if self.cancelled.is_set() else 'completed_with_issues' if has_issues else 'completed'
-        summary={'status':status,'reports':reports,'hdf5_inputs':h5,'run_id':self.run_id}
+        summary={'status':status,'reports':reports,'hdf5_inputs':h5,'results_folder':str(self.layout.root),'run_id':self.run_id}
         atomic_json(self.project.folder/'last_run.json',summary)
         self.emit(f'Run {status.replace("_"," ")}. Results and logs are saved.',type='run_finished',status=status)
         return summary
@@ -260,6 +272,7 @@ class Pipeline:
             if stage=='sanity': saved_settings={'enabled_checks':cfg.get('enabled_checks',[])}
             reports.append({'stage':stage,'input':path,'status':status,'output_files':outputs,
                             'scientific_settings':saved_settings})
+            self._publish(stage,path,reports[-1])
             self.emit(f'{stage}: {status.replace("_"," ")}',type='stage_finished',stage=stage,input=path,status=status)
             for candidate in outputs:
                 name=Path(candidate).name
@@ -296,7 +309,7 @@ class Pipeline:
         if not result_tables:
             return reports
         try:
-            report=publish_results(self.project.folder,path,result_tables,stages,reports)
+            report=publish_results(self.project.folder,path,result_tables,stages,reports,layout=self.layout)
             reports.append(report)
             # Record the public output separately; never make stage resume
             # depend on the workbook's timestamp or display formatting.

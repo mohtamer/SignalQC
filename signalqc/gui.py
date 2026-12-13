@@ -159,7 +159,7 @@ class Window(QMainWindow):
     def build_overview(self,last_project):
         page=self.page('Overview','Try SignalQC with the included recordings, or open a project to process your own data.')
         box=QGroupBox('Included example'); content=QVBoxLayout(box)
-        description=QLabel('Process 18 waveform components from three stations through screening, filtering and sanity checks. The inputs and settings are included. Results are saved in a new project folder.')
+        description=QLabel('Process 18 waveform components from three stations through screening, filtering and sanity checks. The inputs and settings are included. The example saves its files in the Results folder of a new project.')
         description.setWordWrap(True); content.addWidget(description)
         self.overview_run=QPushButton('Run example'); self.overview_run.setObjectName('primary')
         self.overview_run.clicked.connect(self.run_overview_example); content.addWidget(self.overview_run,alignment=Qt.AlignLeft)
@@ -308,9 +308,9 @@ class Window(QMainWindow):
         note=QLabel('All recordings within each input file are examined. Response removal requires a valid response for each trace and recording epoch.'); note.setWordWrap(True); form.addRow(note); page.addWidget(self.generation_box)
         self.build_method_controls(page)
         self.processing_box=QGroupBox('Processing and output'); form=QFormLayout(self.processing_box)
-        self.suffix=QLineEdit('processed_2'); form.addRow('Processed HDF5 suffix',self.suffix)
+        self.suffix=QLineEdit('processed_2'); form.addRow('Internal HDF5 suffix',self.suffix)
         self.figures=QCheckBox('Save diagnostic figures for each trace'); self.figures.setChecked(True); form.addRow(self.figures)
-        self.output_note=QLabel('One consolidated Excel workbook per HDF5 output contains the available results from all selected stages, including acceptance scores and corner frequencies from each method.'); self.output_note.setWordWrap(True); form.addRow(self.output_note); page.addWidget(self.processing_box)
+        self.output_note=QLabel('The Results folder in your project holds the waveforms and one QC results workbook per HDF5 file, including acceptance scores and corner frequencies from each method.'); self.output_note.setWordWrap(True); form.addRow(self.output_note); page.addWidget(self.processing_box)
         self.sanity_box=QGroupBox('Sanity checks'); s=QGridLayout(self.sanity_box); self.checks={}
         for i,(key,name) in enumerate(CHECKS.items()):
             cb=QCheckBox(f'{key}.  {name}'+(' (default: off)' if key=='5' else '')); cb.setChecked(key!='5'); self.checks[key]=cb; s.addWidget(cb,i//2,i%2)
@@ -461,10 +461,10 @@ class Window(QMainWindow):
         cfg=self.collect()
         names={'ingestion':'HDF5 preparation','acceptreject':'Stage 1: accept / reject','filtering':'Stage 2: filtering','sanity':'Stage 3: sanity checks'}
         sequence=' → '.join(names[k] for k in cfg['stages']) or 'No processing stages selected'
-        output=str(self.project.folder) if self.project else 'Choose a project folder when saving or starting the run.'
+        output=str(self.project.folder/'Results') if self.project else 'Your files will be saved in Results inside the project folder you choose.'
         if self.example_ready:
-            output='A new sample project folder will be created automatically.'
-        text=f'{sequence}\nProject folder: {output}\nWorkers: {cfg["workers"]}   |   Resume: {"enabled" if cfg["resume"] else "disabled"}'
+            output='Inside a new example project created automatically.'
+        text=f'{sequence}\nResults folder: {output}\nWorkers: {cfg["workers"]}   |   Resume: {"enabled" if cfg["resume"] else "disabled"}'
         if 'acceptreject' in cfg['stages']:
             legacy=cfg['acceptreject_methods']==list('12345678') and cfg['acceptreject_required_votes']==5
             text+='\nAcceptance: '+('Original voting rules; five-vote setting, eight methods.' if legacy else f'{cfg["acceptreject_required_votes"]} of {len(cfg["acceptreject_methods"])} enabled methods must accept.')
@@ -481,6 +481,8 @@ class Window(QMainWindow):
         self.custom_button.setVisible(self.example_ready)
         self.scan_button.setVisible(not self.example_ready)
         self.run_summary.setText(text)
+        self.open_run_results.setEnabled(bool(self.project and self.results_directory(self.project.folder).is_dir()))
+        self.open_project_folder.setEnabled(bool(self.project))
 
     def build_activity(self):
         page=self.page('Review and run','Confirm the selected workflow, inspect the input inventory and start processing.')
@@ -489,7 +491,9 @@ class Window(QMainWindow):
         self.run_button=QPushButton('Run selected task'); self.run_button.setObjectName('primary'); self.run_button.setEnabled(False); self.run_button.clicked.connect(self.start_run); row.addWidget(self.run_button)
         self.custom_button=QPushButton('Use my own data'); self.custom_button.clicked.connect(self.use_own_data); row.addWidget(self.custom_button)
         self.pause_button=QPushButton('Pause safely'); self.pause_button.setEnabled(False); self.pause_button.clicked.connect(self.pause); row.addWidget(self.pause_button)
-        openout=QPushButton('Open project folder'); openout.clicked.connect(lambda:self.open_path(self.project.folder) if self.project else None); row.addWidget(openout); row.addStretch(); page.addLayout(row)
+        self.open_run_results=QPushButton('Open results folder')
+        self.open_run_results.clicked.connect(lambda:self.open_path(self.results_directory(self.project.folder)))
+        row.addWidget(self.open_run_results); row.addStretch(); page.addLayout(row)
         self.show_live_plots=QCheckBox('Show live plots during screening and filtering')
         self.show_live_plots.setToolTip('Requires Save diagnostic figures for each trace. This setting can be changed during a run.')
         self.show_live_plots.setChecked(True)
@@ -510,16 +514,23 @@ class Window(QMainWindow):
         self.jobs_table=QTableView(); self.jobs_table.setMinimumHeight(110); self.activity_tabs.addTab(self.jobs_table,'Saved job history'); page.addWidget(self.activity_tabs,1)
 
     def build_results(self):
-        page=self.page('Results','Open consolidated results, stored waveforms and diagnostic figures from current or previous projects.')
-        row=QHBoxLayout(); refresh=QPushButton('Refresh project results'); refresh.clicked.connect(lambda:self.refresh_results()); row.addWidget(refresh)
-        browse=QPushButton('Browse existing results folder'); browse.clicked.connect(self.browse_results); row.addWidget(browse)
-        self.results_search=QLineEdit(); self.results_search.setAccessibleName('Filter result files and traces'); self.results_search.setPlaceholderText('Filter files or traces by event, station, network…'); self.results_search.textChanged.connect(self.filter_results); row.addWidget(self.results_search,1); page.addLayout(row)
-        self.show_intermediate=QCheckBox('Show intermediate files and logs'); self.show_intermediate.toggled.connect(self.filter_results); page.addWidget(self.show_intermediate)
+        page=self.page('Results','Open a QC workbook or waveform file. Select a table row to view its trace or saved figure.')
+        row=QHBoxLayout()
+        self.open_results=QPushButton('Open results folder'); self.open_results.setEnabled(False)
+        self.open_results.clicked.connect(lambda:self.open_path(self.results_directory(self.results_source))); row.addWidget(self.open_results)
+        refresh=QPushButton('Refresh project results'); refresh.clicked.connect(lambda:self.refresh_results()); row.addWidget(refresh)
+        browse=QPushButton('Browse other results'); browse.clicked.connect(self.browse_results); row.addWidget(browse)
+        self.open_project_folder=QPushButton('Open project folder'); self.open_project_folder.setEnabled(False)
+        self.open_project_folder.clicked.connect(lambda:self.open_path(self.project.folder)); row.addWidget(self.open_project_folder); row.addStretch(); page.addLayout(row)
+        row=QHBoxLayout()
+        self.results_search=QLineEdit(); self.results_search.setAccessibleName('Filter result files and traces'); self.results_search.setPlaceholderText('Filter files or traces by event, station, network…'); self.results_search.textChanged.connect(self.filter_results); row.addWidget(self.results_search,1)
+        self.show_intermediate=QCheckBox('Show intermediate files and logs')
+        self.show_intermediate.toggled.connect(lambda:self.refresh_results(getattr(self,'results_source',None))); row.addWidget(self.show_intermediate); page.addLayout(row)
         sample_actions=QHBoxLayout()
         compare=QPushButton('Compare sample results');compare.clicked.connect(self.compare_sample_results);sample_actions.addWidget(compare)
         reference=QPushButton('View sample reference results');reference.clicked.connect(lambda:self.refresh_results(APP_ROOT/'test/reference_results'));sample_actions.addWidget(reference)
         sample_actions.addStretch();page.addLayout(sample_actions)
-        split=QSplitter(); self.result_files=QListWidget(); self.result_files.setAccessibleName('Saved result files'); self.result_files.setMinimumWidth(230); self.result_files.setSpacing(3); self.result_files.currentRowChanged.connect(self.select_result); split.addWidget(self.result_files)
+        split=QSplitter(); self.result_files=QListWidget(); self.result_files.setAccessibleName('Saved result files'); self.result_files.setMinimumWidth(230); self.result_files.setWordWrap(True); self.result_files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.result_files.setSpacing(3); self.result_files.currentRowChanged.connect(self.select_result); split.addWidget(self.result_files)
         right=QWidget(); rr=QVBoxLayout(right); rr.setContentsMargins(0,0,0,0); self.result_title=QLabel('Select a saved result'); self.result_title.setStyleSheet('font-size:14pt;font-weight:600;'); rr.addWidget(self.result_title)
         self.result_tabs=QTabWidget(); rr.addWidget(self.result_tabs,1)
         tablepage=QWidget(); tl=QVBoxLayout(tablepage); self.table=QTableView(); self.table.setAccessibleName('Processing results table'); self.table.setSortingEnabled(True); self.table.setSelectionBehavior(QTableView.SelectRows); tl.addWidget(self.table)
@@ -658,7 +669,7 @@ class Window(QMainWindow):
         if hasattr(self,'runtime_info') and not getattr(self,'_applying_config',False): self.update_review()
     def new_project(self):
         if self.busy(): return
-        folder=QFileDialog.getExistingDirectory(self,'Choose a project folder (a new project stores outputs here)',str(default_projects_dir()))
+        folder=QFileDialog.getExistingDirectory(self,'Choose a project folder for your Results',str(default_projects_dir()))
         if folder:
             config=self.collect(); self.load_project(folder)
             if self.project and not self.project.file.exists(): self.apply_config(config); self.save()
@@ -691,7 +702,7 @@ class Window(QMainWindow):
         from .sample_v1 import sample_config
         try:
             cfg=sample_config()
-            self.project=None
+            self.project=None; self.clear_results()
             self.apply_config(cfg)
             self.example_ready=True
             self.project_label.setText('Included example ready')
@@ -791,7 +802,8 @@ class Window(QMainWindow):
         if self.pipeline: self.pipeline.pause(); self.pause_button.setEnabled(False)
     def completed(self,result):
         self.log.appendPlainText('Saved run result: '+result.get('status','finished')); self.progress_panel.finish(result.get('status','finished'))
-        self.activity_label.setText(result.get('status','finished').replace('_',' ').title()); self.refresh_results(); self.run_button.setEnabled(self.can_run() and not self.busy())
+        self.activity_label.setText(result.get('status','finished').replace('_',' ').title())
+        self.refresh_results(reset=True); self.run_button.setEnabled(self.can_run() and not self.busy())
         if self.project.folder==self.example_folder and result.get('status')=='completed':
             self.nav.setCurrentRow(RESULTS_PAGE)
             self.statusBar().showMessage('Example complete. Choose Compare sample results to check this run against the reference.')
@@ -867,26 +879,69 @@ class Window(QMainWindow):
             else: self.config.pop(kind+'s_delimiter',None)
             self.invalidate()
 
-    def refresh_results(self,folder=None):
+    def results_directory(self,folder):
+        # A chosen project, a legacy project or a standalone folder of results.
+        visible=folder/'Results'
+        project=(self.project and self.project.folder==folder) or (folder/'project.json').is_file()
+        if not project and folder.name.lower()=='outputs': return folder  # legacy outputs/results has subfolders
+        if visible.is_dir(): return visible
+        if (folder/'outputs').is_dir(): return folder/'outputs'
+        return visible if project else folder
+
+    def clear_results(self):
+        self.result_paths=[]; self.display_paths=[]; self.result_files.clear()
+        self.selected_workbook=None; self.sheet_picker.clear(); self.sheet_picker.hide()
+        self.current_table=None; self.table.setModel(None); self.table_proxy=self.table_model=None
+        self.result_records=[]; self.display_records=[]; self.wave_data=[]; self.trace_picker.clear()
+        for plot in [*self.waveplots,self.outcome_plot,self.corner_plot]: plot.clear()
+        self.wave_info.clear(); self.text_result.clear(); self.image_label.setText('Select a diagnostic figure.')
+        self.summary_label.setText('Open a decision or filtering table to see its outcome summary.')
+        self.result_title.setText('Select a saved result'); self.result_title.setToolTip('')
+        self.open_results.setEnabled(False); self.open_results.setToolTip(''); self.results_source=None
+        self.results_search.clear(); self.result_tabs.setCurrentIndex(0)
+
+    def refresh_results(self,folder=None,reset=False):
         if folder is None and not self.project: return
-        folder=Path(folder or self.project.folder)
+        root=Path(folder or self.project.folder)
+        if reset or root!=getattr(self,'results_source',None): self.clear_results()
+        self.results_source=root
+        visible=self.results_directory(root)
+        self.open_results.setEnabled(visible.is_dir())
+        self.open_results.setToolTip(str(visible))
+        if self.project: self.open_run_results.setEnabled(self.results_directory(self.project.folder).is_dir())
+        # The flat view never scans the potentially large Figures or working folders.
+        if self.show_intermediate.isChecked():
+            paths=walk_files([root])
+        elif visible.name=='Results':
+            paths=visible.iterdir() if visible.is_dir() else []
+        else:
+            paths=walk_files([visible],excludes=[visible/'.signalqc'])
         suffixes={'.h5','.hdf5','.csv','.xlsx','.json','.log'}
-        self.result_paths=sorted([p for p in walk_files([folder]) if p.suffix.lower() in suffixes and not any(x in p.parts for x in ('.venv','runtime','engines','__pycache__'))],key=lambda p:(0 if p.name.endswith('_results.xlsx') else 1,p.suffix,p.name))
+        def sort_key(p):
+            workbook=' - QC results' in p.stem or p.name.endswith('_results.xlsx')
+            return (p.parent!=visible, not workbook, p.suffix, p.name)
+        files=(p for p in paths if p.suffix.lower() in suffixes and not p.name.startswith(('~$','.'))
+               and 'engines' not in p.parts and p.is_file())
+        self.result_paths=sorted(files,key=sort_key)
         self.filter_results()
     def browse_results(self):
         folder=QFileDialog.getExistingDirectory(self,'Browse existing processed results',str(Path.home()))
         if folder: self.refresh_results(folder)
     def filter_results(self):
         query=self.results_search.text().lower()
-        paths=[p for p in getattr(self,'result_paths',[]) if not p.name.lower().endswith('_ims_output.xlsx') and 'intensity' not in p.parts and p.suffix.lower() not in ('.png','.jpg','.jpeg','.svg','.pdf')]
-        has_consolidated=any(p.name.endswith('_results.xlsx') for p in paths)
+        paths=[p for p in getattr(self,'result_paths',[]) if not p.name.lower().endswith('_ims_output.xlsx') and ' - intensity measures' not in p.stem.lower() and 'intensity' not in p.parts and p.suffix.lower() not in ('.png','.jpg','.jpeg','.svg','.pdf')]
         if not self.show_intermediate.isChecked():
-            paths=[p for p in paths if p.suffix.lower() in ('.h5','.hdf5') or p.suffix.lower() in ('.csv','.xlsx') and (not has_consolidated or p.name.endswith('_results.xlsx'))]
+            consolidated={p for p in paths if p.name.endswith('_results.xlsx') or ' - QC results' in p.stem}
+            paths=[p for p in paths if p.suffix.lower() in ('.h5','.hdf5') or
+                   p.suffix.lower() in ('.csv','.xlsx') and (not consolidated or p in consolidated)]
         self.display_paths=[p for p in paths if query in str(p).lower()]
         self.result_files.clear()
+        names={'results':'QC results','ingestion':'Prepared waveforms','acceptreject':'Accept / reject','filtering':'Filtering','sanity':'Sanity checks'}
         for p in self.display_paths:
-            names={'results':'Consolidated results','ingestion':'Prepared HDF5','acceptreject':'Accept / reject','filtering':'Filtering','sanity':'Sanity checks'}
-            stage=next((names[x] for x in p.parts if x in names),p.parent.name)
+            if p.parent.name.lower()=='results':
+                stage={'.h5':'Waveform file','.hdf5':'Waveform file','.xlsx':'Excel workbook'}.get(p.suffix.lower(),'Results')
+            else:
+                stage=next((names[x] for x in reversed(p.parts) if x in names),p.parent.name)
             self.result_files.addItem(p.name+'\n'+stage)
             self.result_files.item(self.result_files.count()-1).setToolTip(str(p))
         if getattr(self,'table_proxy',None): self.table_proxy.setFilterFixedString(query)
@@ -953,10 +1008,25 @@ class Window(QMainWindow):
         index=self.table.currentIndex()
         if not index.isValid() or self.current_table is None: return None
         return self.current_table.iloc[self.table_proxy.mapToSource(index).row()]
+    def result_link(self,value):
+        path=Path(str(value))
+        book=getattr(self,'selected_workbook',None)
+        if book and not path.is_absolute():
+            path=book.parent/path
+        elif book and not path.is_file():
+            # Preserve workbook links when a complete Results folder is moved.
+            for folder in path.parents:
+                if folder.name.lower()=='results':
+                    path=book.parent/path.relative_to(folder)
+                    break
+        return str(path.resolve()) if path.is_file() else None
+
     def view_table_trace(self):
         row=self.selected_row()
         if row is None: return
-        file=next((self.result_link(row[k]) for k in ['processed_hdf5','source_file','filename','file'] if k in row and pd.notna(row[k]) and Path(str(row[k])).suffix.lower() in ('.h5','.hdf5') and self.result_link(row[k])),None)
+        links=(self.result_link(row[k]) for k in ('processed_hdf5','source_file','filename','file')
+               if k in row and pd.notna(row[k]) and Path(str(row[k])).suffix.lower() in ('.h5','.hdf5'))
+        file=next(filter(None,links),None)
         if not file: self.error('This row has no accessible HDF5 path. Select its HDF5 file in the results list.'); return
         key=next((str(row[k]) for k in ['trace.id','trace_id'] if k in row and pd.notna(row[k])),None)
         try:
@@ -967,15 +1037,11 @@ class Window(QMainWindow):
     def view_table_figure(self):
         row=self.selected_row()
         if row is None: return
-        file=next((self.result_link(row[k]) for k in ['figure_avd','figure_path','figure_fas'] if k in row and pd.notna(row[k]) and self.result_link(row[k])),None)
+        links=(self.result_link(row[k]) for k in ('figure_avd','figure_path','figure_fas') if k in row and pd.notna(row[k]))
+        file=next(filter(None,links),None)
         if file:
             self.image_label.setPixmap(QPixmap(file).scaled(1100,900,Qt.KeepAspectRatio,Qt.SmoothTransformation)); self.result_tabs.setCurrentIndex(2)
         else: self.error('No saved diagnostic figure is linked to this row.')
-    def result_link(self,value):
-        path=Path(str(value))
-        if not path.is_absolute() and getattr(self,'selected_workbook',None):path=self.selected_workbook.parent/path
-        return str(path.resolve()) if path.is_file() else None
-
     def compare_sample_results(self):
         if self.busy():return
         folder=self.example_folder if self.project and self.project.folder==self.example_folder else QFileDialog.getExistingDirectory(self,'Choose your completed sample project folder',str(self.project.folder if self.project else default_projects_dir()))

@@ -11,7 +11,19 @@ WAVE_EXT={'.seed','.mseed','.miniseed','.ms','.output','.sac','.segy','.sgy','.g
 RESPONSE_EXT={'.resp','.dataless','.xml','.stationxml','.xseed'}
 SKIP_DIRS={'.git','.venv','__pycache__','.idea','node_modules','build','runtime'}
 
-def walk_files(paths, excludes=()):
+def prune_project_files(base, dirs, names):
+    """Do not rediscover generated data during recursive input searches."""
+    # Only reserve folder names such as Results inside a SignalQC project.
+    # An explicitly chosen file or Results folder still opens directly.
+    if 'project.sqlite' in names or '.signalqc' in dirs or 'project.json' in names:
+        dirs[:] = [d for d in dirs if d.casefold() not in {'.signalqc', 'results', 'outputs', 'reference_data'}]
+        generated = {'project.json', '.run.lock', 'pause.request', 'input_scan.json', 'last_run.json'}
+        names[:] = [n for n in names if n not in generated and not n.startswith(('project.sqlite', '.signalqc_'))]
+    if 'normalized_hdf5' in dirs and Path(base).name == 'inputs' and (Path(base).parent / 'project.sqlite').is_file():
+        dirs.remove('normalized_hdf5')
+
+
+def walk_files(paths, excludes=(), *, inputs=False):
     seen=set()
     roots=[Path(p).resolve() for p in excludes]
     if isinstance(paths,(str,Path)): paths=[paths]
@@ -22,6 +34,8 @@ def walk_files(paths, excludes=()):
         if any(p==x or x in p.parents for x in roots): continue
         def scan(folder):
             for root,dirs,names in os.walk(folder):
+                if inputs:
+                    prune_project_files(root, dirs, names)
                 dirs[:]=sorted(d for d in dirs if d not in SKIP_DIRS and not any(Path(root,d).resolve()==x or x in Path(root,d).resolve().parents for x in roots))
                 for name in sorted(names):
                     if not name.startswith('~$'): yield Path(root,name)
@@ -80,7 +94,7 @@ def inspect_inputs(config, project_folder=None, progress=None):
         # app/project trees only when scanning a broader ancestor directory.
         exclude=[root for root in [Path(project_folder).resolve() if project_folder else None,APP_ROOT]
                  if root is not None and root!=p and p in root.parents]
-        selected.extend(walk_files([p],exclude))
+        selected.extend(walk_files([p],exclude,inputs=True))
     files=sorted(set(selected),key=str)
     from .hdf5_profiles_v1 import hdf5_review_fingerprint
     hdf5_files=[str(path) for path in files if path.suffix.lower() in ('.h5','.hdf5')]

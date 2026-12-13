@@ -566,12 +566,13 @@ def write_workbook(path, rows, settings_rows=()):
     return str(path)
 
 
-def publish_results(project_folder, source, tables, stages, stage_reports=()):
+def publish_results(project_folder, source, tables, stages, stage_reports=(), layout=None):
+    from .output_folder import ResultsLayout
+    layout = layout or ResultsLayout(project_folder)
     source = Path(source).resolve()
     token = hashlib.sha256(str(source).encode()).hexdigest()[:12]
-    stem = re.sub(r'[^A-Za-z0-9_.-]', '_', source.stem) or 'waveforms'
-    target = Path(project_folder) / 'outputs' / 'results' / (stem + '_' + token)
-    path = target / (stem + '_results.xlsx')
+    target = layout.work / 'reports' / token
+    path = layout.destination(source, 'QC results', '.xlsx')
     audit_path = target / 'report_audit.json'
     inputs = [source, Path(__file__)] + [Path(p) for _, p in tables]
     stable_reports = [dict(r, status='completed' if r.get('status') == 'cached' else r.get('status')) for r in stage_reports]
@@ -582,7 +583,10 @@ def publish_results(project_folder, source, tables, stages, stage_reports=()):
             return dict(stage='results', input=str(source), status='cached', output_files=[str(path)], row_count=prior['output_rows'])
     rows, audit = consolidate(source, tables, stages, stage_reports)
     settings_rows=processing_settings_rows(stage_reports)
+    layout.remap(rows)
     write_workbook(path, rows, settings_rows)
+    layout.remember(source, 'QC results', path)
+    layout.save()
     audit['scientific_settings']=settings_rows
     audit.update(fingerprint=fingerprint, workbook=str(path), workbook_fingerprint=signature([path], {}))
     atomic_json(audit_path, audit)

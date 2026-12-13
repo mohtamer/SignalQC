@@ -22,7 +22,7 @@ def mapping_files(paths, project_folder=None):
         # while broad ancestor scans omit application/generated project trees.
         excludes=[root for root in (APP_ROOT,Path(project_folder).resolve() if project_folder else None)
                   if root is not None and root!=path and path in root.parents]
-        found.update(p for p in walk_files([path],excludes) if p.suffix.lower() in ('.h5','.hdf5'))
+        found.update(p for p in walk_files([path],excludes,inputs=True) if p.suffix.lower() in ('.h5','.hdf5'))
     return [str(path) for path in sorted(found,key=str)]
 
 

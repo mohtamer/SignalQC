@@ -1,6 +1,7 @@
 """Read-only comparison of a completed sample run with the supplied reference."""
 from pathlib import Path
 import json
+import re
 import h5py
 import numpy as np
 import pandas as pd
@@ -15,6 +16,10 @@ def _files(folder,pattern):
 
 def _run_files(root,stage,pattern):
     """Prefer the completed run manifest over outputs from obsolete attempts."""
+    label='QC results' if stage=='results' else 'Filtered waveforms'
+    ext='.xlsx' if stage=='results' else '.h5'
+    def matches(p):
+        return p.match(pattern) or (p.suffix.lower()==ext and re.search(r' - '+label+r'(?: \(\d+\))?$',p.stem))
     manifest=root/'last_run.json'
     if manifest.is_file():
         report=json.loads(manifest.read_text(encoding='utf-8'))
@@ -23,19 +28,22 @@ def _run_files(root,stage,pattern):
         paths=[]
         for item in report.get('reports',[]):
             if item.get('stage')!=stage or item.get('status') not in ('completed','cached'):continue
-            for value in item.get('output_files',[]):
+            for value in item.get('result_files') or item.get('output_files',[]):
                 p=Path(value)
                 if not p.is_absolute():p=root/p
-                if p.match(pattern):
+                if matches(p):
                     if not p.resolve().is_relative_to(root):
                         # Use this project's copy even if the former location exists.
                         parts=p.parts
-                        if 'outputs' in parts:p=root/Path(*parts[parts.index('outputs'):])
+                        if 'Results' in parts:p=root/Path(*parts[parts.index('Results'):])
+                        elif 'outputs' in parts:p=root/Path(*parts[parts.index('outputs'):])
                     if not p.resolve().is_relative_to(root):
                         raise ValueError('An output points outside the selected project: '+p.name)
                     if not p.is_file():raise ValueError('A completed output is missing: '+p.name)
                     paths.append(p)
         return sorted(set(paths))
+    if (root/'Results').is_dir():
+        return sorted(p for p in (root/'Results').iterdir() if p.is_file() and matches(p))
     return _files(root,pattern)
 
 def _missing(v):

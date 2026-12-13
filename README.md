@@ -36,7 +36,7 @@ Repository: [github.com/mohtamer/SignalQC](https://github.com/mohtamer/SignalQC)
 
 ## Start here
 
-**[Download the complete Windows app](https://github.com/mohtamer/SignalQC/releases/download/v2026.12.14/SignalQC_Public_2026-12-14.zip)** for offline use. Extract it, open **Launch SignalQC.cmd**, and press **Run example** on the **Overview** screen.
+**[Download the complete Windows app](https://github.com/mohtamer/SignalQC/releases/download/v2026.12.14.1/SignalQC_Public_2026-12-14_1.zip)** for offline use. Extract it, open **Launch SignalQC.cmd**, and press **Run example** on the **Overview** screen.
 
 | Package | How to open it | What you need |
 |---|---|---|
@@ -54,7 +54,7 @@ The reference environment is Python **3.12.14** and R **4.5.1**. Later interpret
 The `test` folder contains one earthquake: **11 May 2013, 02:08:12 UTC**, magnitude **6.3 Mwp**. There are **18 waveform components** from **AE.AJN, AE.ALN and AE.MSF**, including HH and HN recordings. The input HDF5 already contains response-corrected acceleration and the original counts required by the clipping check. Instrument-response files are therefore unnecessary for this demonstration.
 
 1. SignalQC opens on **Overview** every time. Press **Run example** under **Included example**. SignalQC checks the preloaded inputs, creates a fresh project in your user folder, and runs all three stages.
-2. When **Results** opens, choose **Compare sample results** to check the run against the supplied reference. To find the output files, choose **Review and run → Open project folder**.
+2. When **Results** opens, choose **Compare sample results** to check the run against the supplied reference. To find the output files, choose **Open results folder**.
 
 To continue a saved project instead, choose **Reopen last project** on **Overview** or **Open project** in the sidebar.
 
@@ -118,7 +118,13 @@ Screening and filtering align each compatible triplet to its shared UTC interval
 - **Stage 2:** the selected SNR–Kishida, empirical, displacement–Ancheta, Guo and Hussein/Kishida methods. Guo runs in Python; MATLAB is not required. **USGS remains disabled.** Missing valid corner estimates use the configured fallbacks and are reported.
 - **Stage 3:** individual check outcomes and a final outcome. Check 5 is off by default. A disabled or unavailable check must not be read as a pass.
 
-The project stores one consolidated **`*_results.xlsx`** per processed input/grouping, including classifier scores, corner estimates from each enabled method, final corners, windows and sanity outcomes. Processed waveforms are saved in **`*_processed_2.h5`** with acceleration, velocity and displacement. The suffix is configurable. Diagnostic plots remain available in the Figures folders; they do not crowd the Results file list. Intermediate logs and checkpoints support diagnosis and resuming.
+Choose **Open results folder** on **Review and run** or **Results**. SignalQC saves new files together in the `Results` folder inside your project. Each filename starts with the input name or group, followed by the type of output.
+
+- `QC results.xlsx` contains classifier scores, corner estimates from each enabled method, final corners, windows and sanity outcomes.
+- `Prepared waveforms.h5` contains the waveforms prepared during conversion.
+- `Filtered waveforms.h5` contains the processed acceleration, velocity and displacement.
+
+The selected stages determine which files appear. Optional plots are in `Results/Figures`. SignalQC keeps logs and checkpoints separately for troubleshooting and resuming. Older projects and the supplied reference files retain their original names.
 
 For newly converted data, choose monthly, yearly or another available grouping under HDF5 preparation. Existing HDF5 inputs keep their input grouping. Hypocentral distance uses epicentral distance and event depth, **without station elevation**.
 

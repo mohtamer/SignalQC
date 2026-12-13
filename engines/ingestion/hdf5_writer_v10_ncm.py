@@ -311,6 +311,7 @@ def distances(event_lat, event_lon, depth_km, station_lat, station_lon, elevatio
 
 
 def _paths(config, key, extensions, responses=False):
+    from signalqc.data import prune_project_files
     selected = config.get(key) or []
     if isinstance(selected, str):
         selected = [selected]
@@ -325,6 +326,7 @@ def _paths(config, key, extensions, responses=False):
             found[str(p).casefold()] = p
             continue
         for base, dirs, names in os.walk(p):
+            prune_project_files(base, dirs, names)
             dirs[:] = [d for d in dirs if d not in excluded and Path(base, d).resolve() != outdir]
             for name in names:
                 f = Path(base, name)
